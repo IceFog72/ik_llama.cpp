@@ -26,6 +26,7 @@
 #include <unordered_map>
 #include <tuple>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <variant>
 
@@ -268,6 +269,10 @@ struct common_params_speculative {
 
     llama_context_params cparams_dft; // these are the parameters for the draft llama_context
 
+    // Context parameters borrow the CUDA option text. Keep residency draft
+    // options alive across temporary gpt_params and speculative stage copies.
+    std::shared_ptr<const std::string> cuda_params_dft;
+
     // draft affinity from --draft-params; empty = inherit the target
     std::vector<int32_t> cpu_affinity;
     bool cpu_affinity_configured = false; // a draft affinity was requested
@@ -476,10 +481,15 @@ struct gpt_params {
     bool use_thp           = false; // use transparent huge pages (linux only)
     bool validate_quants   = false; // if true, check for NaNs while loading the model
     bool only_active_exps  = true;  // if true, offload only active experts (relevant only for hybrid CPU/GPU)
-    int  moe_resident      = 0;     // B3: adaptive per-layer active-expert LRU slots per bank pool in VRAM (0 = disabled, -1 = auto)
+    int  moe_resident      = 0;     // 0 = disabled, -1 = auto hybrid residency; positive legacy slot counts remain available to programmatic callers
     int  moe_resident_mib = 0; // auto cache cap per CUDA backend in MiB (0 = existing automatic budget)
     bool moe_resident_zero_fill = false; // old profiler by default; true includes zero fills
     bool moe_resident_grouping = false; // layout-grouped complete cache; shared cache by default
+    bool moe_resident_mtp = false; // opt-in MTP memory/graph shortcuts, also requires auto residency
+    uint32_t moe_resident_options = 0;  // ggml_moe_resident_option; opt-in experiments
+    ggml_moe_resident_cache_policy moe_resident_cache_policy = GGML_MOE_RESIDENT_CACHE_ENV;
+    std::string moe_resident_profile;      // read-only Strata-compatible expert counts
+    std::string moe_resident_profile_save; // optional learned counts destination
     bool merge_qkv         = false; // if true, merge separate Q, K, V tensors into a single, contiguous tensor
     bool merge_up_gate_exps= false; // if true, merge ffn_up_exps and ffn_gate_exps into a single, contiguous tensor
     bool defer_experts     = false; // if true, defer expert mmap residency to speed up model loading (Linux only)

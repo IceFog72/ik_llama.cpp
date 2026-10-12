@@ -1537,7 +1537,7 @@ llm_expert_gating_func_type   gating_op,
          const llm_build_cb & cb, int il, ggml_cgraph * graph, bool add_input,
          ggml_tensor * up_gate_exps, ggml_tensor * up_gate_exps_b,
          ggml_tensor * input_logits, ggml_tensor * down_exps_s,
-         ggml_tensor * selected_experts) {
+         ggml_tensor * selected_experts, ggml_tensor ** expert_output) {
 
     GGML_ASSERT(gate_inp || input_logits);
 
@@ -1610,6 +1610,15 @@ llm_expert_gating_func_type   gating_op,
             //        lctx.cparams.min_experts, lctx.cparams.thresh_experts); // [n_expert_used, n_tokens]
             selected_experts = ggml_top_k(ctx, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         }
+    }
+    // top_k is a view of the full argsort: token columns retain n_expert
+    // stride. Pack small hybrid verification windows so the residency path
+    // can copy and mask all routed rows as one contiguous ID tensor.
+    if (lctx.cparams.moe_resident < 0 &&
+            (lctx.cparams.moe_resident_options & GGML_MOE_RESIDENT_VERIFICATION) &&
+            n_tokens > 1 && n_tokens <= 16 &&
+            !ggml_is_contiguous(selected_experts)) {
+        selected_experts = ggml_cont(ctx, selected_experts);
     }
     cb(selected_experts, "ffn_moe_topk", il);
     ggml_tensor * weights = ggml_get_rows(ctx,
@@ -1734,6 +1743,7 @@ llm_expert_gating_func_type   gating_op,
 
     ggml_tensor * experts = llm_build_lora_mm_id(lctx, ctx, down_exps, par, selected_experts); // [n_embd, n_expert_used, n_tokens]
     cb(experts, "ffn_moe_down", il);
+    if (expert_output) *expert_output = experts;
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx, experts, down_exps_b, selected_experts);
@@ -1834,7 +1844,13 @@ llm_expert_gating_func_type   gating_op,
         auto the_gate_inp = gate_inp->extra ? ((ggml_split_tensor_t *)gate_inp->extra)->splits[lctx.model.main_gpu] : gate_inp;
         auto the_gate_inp_b = gate_inp_b ? gate_inp_b->extra ? ((ggml_split_tensor_t *)gate_inp_b->extra)->splits[lctx.model.main_gpu] : gate_inp_b : nullptr;
         auto the_exp_probs_b = exp_probs_b ? exp_probs_b->extra ? ((ggml_split_tensor_t *)exp_probs_b->extra)->splits[lctx.model.main_gpu] : exp_probs_b : nullptr;
-        //int n_before = graph->n_nodes;
+        // Keep the independent shared branch immediately after the routed
+        // projections, before their reduction. The resident scheduler can
+        // launch it while its CPU worker finishes the nonresident experts.
+        bool overlap_shared = lctx.cparams.moe_resident < 0 &&
+                (lctx.cparams.moe_resident_options & GGML_MOE_RESIDENT_PIPELINE) && cur->ne[1] <= 16 &&
+                up_shexp && gate_shexp && down_shexp && !split_up_shexp;
+        ggml_tensor * expert_output = nullptr;
         auto routed_out = llm_build_moe_ffn(ctx, lctx, cur,
                     the_gate_inp, the_gate_inp_b,
                     up_exps,   up_exps_b,
@@ -1843,13 +1859,16 @@ llm_expert_gating_func_type   gating_op,
                     the_exp_probs_b,
                     n_expert, n_expert_used,
                     type_op, norm_w, scale_w, w_scale,
-                    gating_op, cb, il, graph, false, up_gate_exps, up_gate_exps_b);
+                    gating_op, cb, il, graph, false, up_gate_exps, up_gate_exps_b,
+                    nullptr, nullptr, nullptr, overlap_shared ? &expert_output : nullptr);
+        overlap_shared = overlap_shared && expert_output && expert_output->op == GGML_OP_MUL_MAT_ID &&
+                expert_output->src[1]->op == GGML_OP_MOE_FUSED_UP_GATE;
         cb(routed_out, "routed_out", il);
         if (add_input) {
             routed_out = ggml_add(ctx, routed_out, input);
             cb(routed_out, "routed_out_with_inp", il);
         }
-        ggml_build_forward_expand(graph, routed_out);
+        ggml_build_forward_expand(graph, overlap_shared ? expert_output : routed_out);
 
         bool handled_add_extra = false;
         if (up_shexp && gate_shexp && down_shexp) {
@@ -1924,7 +1943,7 @@ llm_expert_gating_func_type   gating_op,
                         up_shexp,   up_b_shexp,   nullptr,
                         gate_shexp, gate_b_shexp, nullptr,
                         down_shexp, down_b_shexp, nullptr,
-                        nullptr, type_op_shexp, LLM_FFN_PAR, cb, il, graph);
+                        nullptr, type_op_shexp, LLM_FFN_PAR, cb, il, overlap_shared ? nullptr : graph);
                 cb(shared_out, "ffn_shexp_out", il);
                 if (shexp_gate) {
                     auto shared_gate = llm_build_lora_mm(lctx, ctx, shexp_gate, cur);
@@ -1938,6 +1957,7 @@ llm_expert_gating_func_type   gating_op,
                     }
                     cb(shared_out, "ffn_shexp_gated", il);
                 }
+                if (overlap_shared) ggml_build_forward_expand(graph, shared_out);
                 cur = ggml_add(ctx, routed_out, shared_out);
                 cb(cur, "ffn_out", il);
             }

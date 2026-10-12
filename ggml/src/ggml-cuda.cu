@@ -4492,7 +4492,8 @@ void ggml_backend_cuda_moe_copy_rows(ggml_backend_t backend, ggml_tensor * dst,
         const ggml_tensor * src, const ggml_tensor * ids) {
     GGML_ASSERT(ggml_backend_is_cuda(backend) && dst->type == GGML_TYPE_F32 &&
             ids->type == GGML_TYPE_I32 && ggml_is_contiguous(dst) && ggml_is_contiguous(ids) &&
-            dst->ne[1] == ids->ne[0] && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+            dst->ne[1] == ids->ne[0] && dst->ne[2] == ids->ne[1] && dst->ne[3] == 1 &&
+            ids->ne[2] == 1 && ids->ne[3] == 1 &&
             (!src || (src->type == GGML_TYPE_F32 && ggml_is_contiguous(src) && ggml_are_same_shape(src, dst))));
     auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
     ggml_cuda_set_device(ctx->device);
@@ -4518,7 +4519,7 @@ static inline ggml_cuda_graph * ggml_cuda_get_graph(ggml_backend_cuda_context & 
 }
 
 static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph * graph, ggml_cgraph * cgraph,
-    bool use_cuda_graph, cudaStream_t stream) {
+    bool use_cuda_graph, cudaStream_t stream, bool resident_pair = false) {
 
     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
     graph->cpy_dest_ptrs.clear();
@@ -4550,7 +4551,8 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
             auto src0_1 = node->src[0];
             auto src0_2 = node->src[1];
             auto src1   = node->src[2];
-            if (src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || src1->type != GGML_TYPE_F32 ||
+            if (src1->ne[1] != 1 || src1->ne[2] < 1 ||
+                src1->ne[2] > (resident_pair ? 16 : 1) || src1->ne[3] != 1 || src1->type != GGML_TYPE_F32 ||
                 !ggml_is_quantized(src0_1->type) || (src0_2 && !ggml_is_quantized(src0_2->type))) {
                 use_cuda_graph = false;
             } else {
@@ -4699,7 +4701,7 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
     [[maybe_unused]] const bool integrated = false; //ggml_cuda_info().devices[cuda_ctx->device].integrated;
 
 #ifdef USE_CUDA_GRAPH
-    auto graph = use_cuda_graph ? ggml_cuda_get_graph(*cuda_ctx, ggml_cuda_graph_get_key(cgraph)) : nullptr;
+    auto graph = use_cuda_graph ? cuda_ctx->cur_graph : nullptr;
 #endif
 
 #if IK_PRINT_TIMING
@@ -4756,7 +4758,8 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
     }
 }
 
-GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t backend,
+        ggml_cgraph * cgraph, const void * resident_graph_key) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
@@ -4773,7 +4776,7 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
 
     ggml_cuda_graph * graph = nullptr;
     if (use_cuda_graph) {
-        auto graph_key = ggml_cuda_graph_get_key(cgraph);
+        auto graph_key = resident_graph_key ? resident_graph_key : ggml_cuda_graph_get_key(cgraph);
         graph = ggml_cuda_get_graph(*cuda_ctx, graph_key);
     }
     cuda_ctx->cur_graph = graph;
@@ -4787,7 +4790,8 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
                 cgraph->nodes[0]->op == GGML_OP_MOE_FUSED_UP_GATE &&
                 cgraph->nodes[1]->op == GGML_OP_MUL_MAT_ID &&
                 cgraph->nodes[1]->src[1] == cgraph->nodes[0] &&
-                cgraph->nodes[0]->src[2]->ne[2] == 1;
+                cgraph->nodes[0]->src[2]->ne[2] >= 1 &&
+                cgraph->nodes[0]->src[2]->ne[2] <= (resident_graph_key ? 16 : 1);
         if (ggml_cuda_info().devices[cuda_ctx->device].cc < CC_AMPERE &&
                 !(complete_ffn && ggml_cuda_info().devices[cuda_ctx->device].cc >= CC_TURING)) {
             graph->disable_due_to_gpu_arch = true;
@@ -4807,7 +4811,8 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
     if (use_cuda_graph) {
         cuda_graph_update_required = is_cuda_graph_update_required(graph, cgraph);
 
-        use_cuda_graph = check_node_graph_compatibility_and_refresh_copy_ops(graph, cgraph, use_cuda_graph, cuda_ctx->stream());
+        use_cuda_graph = check_node_graph_compatibility_and_refresh_copy_ops(graph, cgraph, use_cuda_graph,
+                cuda_ctx->stream(), resident_graph_key != nullptr);
 
         // Disable CUDA graphs (from the next token) if the use-case is demanding too many consecutive graph updates.
         if (use_cuda_graph) {
@@ -4847,12 +4852,27 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
     bool use_cuda_graph = false;
     bool cuda_graph_update_required = false;
 #endif // USE_CUDA_GRAPH
+    GGML_UNUSED(resident_graph_key);
 
     bool graph_evaluated_or_captured = false;
 
     evaluate_and_capture_cuda_graph(cuda_ctx, cgraph, graph_evaluated_or_captured, use_cuda_graph, cuda_graph_update_required);
 
     return GGML_STATUS_SUCCESS;
+}
+
+GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    return ggml_backend_cuda_graph_compute_impl(backend, cgraph, nullptr);
+}
+
+enum ggml_status ggml_backend_cuda_moe_graph_compute(ggml_backend_t backend,
+        ggml_cgraph * graph, const void * graph_key) {
+    GGML_ASSERT(graph_key && graph && graph->n_nodes == 2 &&
+            graph->nodes[0]->op == GGML_OP_MOE_FUSED_UP_GATE &&
+            graph->nodes[1]->op == GGML_OP_MUL_MAT_ID &&
+            graph->nodes[1]->src[1] == graph->nodes[0] &&
+            graph->nodes[0]->src[2]->ne[2] >= 1 && graph->nodes[0]->src[2]->ne[2] <= 16);
+    return ggml_backend_cuda_graph_compute_impl(backend, graph, graph_key);
 }
 
 GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, const ggml_tensor * op) {

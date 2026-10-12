@@ -3,6 +3,13 @@
 // Like other private-implementation tests, this target is not built on Windows.
 #include "../ggml/src/ggml-backend.cpp"
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 static int failures = 0;
 
 static void check(bool condition, const char * message) {
@@ -929,7 +936,8 @@ static void test_complete_ffn(bool combined, bool fail_cache, bool mixed_quant =
         auto ** wb = backend == cuda ? gpu_banks[layer] : banks[layer];
         auto * up = ggml_moe_up_gate(ctx, wb[0], wb[1], a, r, GGML_UNARY_OP_SILU);
         auto * down = ggml_mul_mat_id(ctx, wb[2], up, r);
-        auto * out = ggml_sqr(ctx, ggml_mul(ctx, down, w));
+        auto * weighted = ggml_mul(ctx, down, w);
+        auto * out = ggml_sqr(ctx, weighted);
         auto * graph = ggml_new_graph_custom(ctx, 64, false);
         ggml_build_forward_expand(graph, out);
         auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
@@ -977,7 +985,8 @@ static void test_complete_ffn(bool combined, bool fail_cache, bool mixed_quant =
         for (int layer = 0; layer < layers; ++layer) {
             auto * up = ggml_moe_up_gate(ctx, banks[layer][0], banks[layer][1], act, ids, GGML_UNARY_OP_SILU);
             auto * down = ggml_mul_mat_id(ctx, banks[layer][2], up, ids);
-            outputs[layer] = ggml_sqr(ctx, ggml_mul(ctx, down, weights));
+            auto * weighted = ggml_mul(ctx, down, weights);
+            outputs[layer] = ggml_sqr(ctx, weighted);
             ggml_set_output(outputs[layer]);
             ggml_build_forward_expand(graph, outputs[layer]);
         }
@@ -1104,6 +1113,361 @@ static void test_complete_ffn(bool combined, bool fail_cache, bool mixed_quant =
 #endif
 
 #ifdef GGML_USE_CUDA
+static void test_scan_address_collision() {
+    constexpr int width = 256, hidden = 256, experts = 16, top_k = 4;
+    auto * cuda = ggml_backend_cuda_init(0, nullptr, nullptr);
+    check(cuda != nullptr, "scanner collision CUDA backend initializes");
+    if (!cuda) return;
+    auto * cpu = ggml_backend_cpu_init();
+    ggml_backend_t backends[] = {cuda, cpu};
+    auto * sched = ggml_backend_sched_new(backends, nullptr, 2, 128, false);
+    ggml_backend_sched_set_moe_resident_model_info(sched, 40, experts, top_k);
+    ggml_backend_sched_set_moe_resident_budget(sched, 1024 * 1024);
+    ggml_backend_sched_set_moe_resident(sched, -1);
+    sched->moe_ffn = new ggml_backend_sched_moe_ffn;
+    sched->moe_ffn->tasks.resize(37);
+
+    auto * ctx = ggml_init({8 * 1024 * 1024, nullptr, true});
+    std::vector<ggml_backend_buffer_t> buffers;
+    auto allocate_host = [&](ggml_tensor * tensor, bool weights) {
+        auto * buft = ggml_backend_cuda_host_buffer_type();
+        auto buffer = ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft, tensor));
+        GGML_ASSERT(buffer);
+        ggml_backend_tensor_alloc(buffer, tensor, ggml_backend_buffer_get_base(buffer));
+        if (weights) ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        buffers.push_back(buffer);
+    };
+    struct pair_nodes { ggml_tensor * up; ggml_tensor * down; };
+    std::array<pair_nodes, 3> pairs{};
+    std::array<ggml_tensor *, 3> up_banks{}, gate_banks{}, down_banks{};
+    for (int p = 0; p < 3; ++p) {
+        const int layer = p == 1 ? 36 : 35;
+        up_banks[p] = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, width, hidden, experts);
+        gate_banks[p] = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, width, hidden, experts);
+        down_banks[p] = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, hidden, width, experts);
+        ggml_format_name(up_banks[p], "blk.%d.ffn_up_exps.weight", layer);
+        ggml_format_name(gate_banks[p], "blk.%d.ffn_gate_exps.weight", layer);
+        ggml_format_name(down_banks[p], "blk.%d.ffn_down_exps.weight", layer);
+        allocate_host(up_banks[p], true);
+        allocate_host(gate_banks[p], true);
+        allocate_host(down_banks[p], true);
+    }
+    auto * act = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 1, 1);
+    auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, 1);
+    allocate_host(act, false);
+    allocate_host(ids, false);
+    for (int p = 0; p < 3; ++p) {
+        pairs[p].up = ggml_moe_up_gate(ctx, up_banks[p], gate_banks[p], act, ids, GGML_UNARY_OP_SILU);
+        pairs[p].down = ggml_mul_mat_id(ctx, down_banks[p], pairs[p].up, ids);
+    }
+    auto make_graph = [&](std::initializer_list<pair_nodes> selected) {
+        auto * graph = ggml_new_graph_custom(ctx, 128, false);
+        for (const auto & pair : selected) {
+            ggml_set_output(pair.down);
+            ggml_build_forward_expand(graph, pair.down);
+        }
+        return graph;
+    };
+
+    // Model graph-arena reuse: the retained descriptor for layer 36 still
+    // points at layer 35's DOWN node. The map entry belongs to layer 35, so
+    // this is not evidence that layer 36 itself was seen twice.
+    auto stale = std::make_unique<ggml_backend_sched_moe_ffn::task>();
+    stale->layer = 36;
+    stale->up = pairs[0].down;
+    stale->down = pairs[1].down;
+    sched->moe_ffn->tasks[36] = std::move(stale);
+    auto * collision_graph = make_graph({pairs[0], pairs[1]});
+    const auto repeated_before = sched->moe_ffn_reject_n[sched->MOE_FFN_R_REPEATED];
+    ggml_backend_sched_moe_ffn_scan(sched, collision_graph);
+    auto & f = *sched->moe_ffn;
+    check(f.graph_tasks.count(pairs[0].up) && f.graph_tasks.at(pairs[0].up) == f.tasks[35].get(),
+            "address collision leaves layer 35 UP registered to its own task");
+    check(f.graph_tasks.count(pairs[0].down) && f.graph_tasks.at(pairs[0].down) == f.tasks[35].get(),
+            "address collision leaves layer 35 DOWN registered to its own task");
+    check(f.graph_tasks.count(pairs[1].up) && f.graph_tasks.at(pairs[1].up) == f.tasks[36].get(),
+            "address collision does not suppress layer 36 UP registration");
+    check(f.graph_tasks.count(pairs[1].down) && f.graph_tasks.at(pairs[1].down) == f.tasks[36].get(),
+            "address collision does not suppress layer 36 DOWN registration");
+    check(sched->moe_ffn_reject_n[sched->MOE_FFN_R_REPEATED] == repeated_before,
+            "cross-layer address collision is not classified as a repeated layer");
+
+    // A second complete pair for the same named layer remains a true repeat
+    // and disables both occurrences for this scan.
+    auto * repeated_graph = make_graph({pairs[0], pairs[2]});
+    const auto same_layer_before = sched->moe_ffn_reject_n[sched->MOE_FFN_R_REPEATED];
+    ggml_backend_sched_moe_ffn_scan(sched, repeated_graph);
+    check(sched->moe_ffn_reject_n[sched->MOE_FFN_R_REPEATED] == same_layer_before + 1,
+            "two distinct complete pairs for the same layer remain rejected");
+    check(!f.graph_tasks.count(pairs[0].up) && !f.graph_tasks.count(pairs[0].down),
+            "true repeated layer has no partial residency registration");
+
+    ggml_backend_sched_free(sched);
+    for (auto buffer : buffers) ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(cpu);
+    ggml_backend_free(cuda);
+}
+
+static void test_background_window(bool mixed_quant = false, const char * policy = "background") {
+    constexpr int width = 256, hidden = 256, experts = 16, top_k = 4, tokens = 4;
+    const char * old_policy_value = getenv("GGML_MOE_RESIDENT_POLICY");
+    const std::string old_policy = old_policy_value ? old_policy_value : "";
+    const bool had_old_policy = old_policy_value != nullptr;
+    const bool background = strcmp(policy, "background") == 0;
+    const bool prefetch = strcmp(policy, "lru") == 0;
+    setenv("GGML_MOE_RESIDENT_POLICY", policy, 1);
+    if (prefetch) ggml_moe_prefetch_set_n_threads(1);
+
+    auto * cuda = ggml_backend_cuda_init(0, nullptr, nullptr);
+    check(cuda != nullptr, "background window CUDA backend initializes");
+    if (!cuda) {
+        if (had_old_policy) setenv("GGML_MOE_RESIDENT_POLICY", old_policy.c_str(), 1);
+        else unsetenv("GGML_MOE_RESIDENT_POLICY");
+        return;
+    }
+    auto * cpu = ggml_backend_cpu_init();
+    ggml_backend_cpu_set_n_threads(cpu, 2);
+    ggml_backend_t backends[] = {cuda, cpu};
+    auto * sched = ggml_backend_sched_new(backends, nullptr, 2, 128, false);
+    ggml_backend_sched_set_moe_resident_options(sched, GGML_MOE_RESIDENT_VERIFICATION, GGML_MOE_RESIDENT_CACHE_ENV);
+    ggml_backend_sched_set_moe_resident_model_info(sched, 1, experts, top_k);
+    ggml_backend_sched_set_moe_resident_budget(sched, 1024 * 1024);
+    ggml_backend_sched_set_moe_resident(sched, -1);
+    auto * sources = ggml_init({8 * 1024 * 1024, nullptr, true});
+    std::vector<ggml_backend_buffer_t> buffers;
+    auto allocate = [&](ggml_tensor * tensor, ggml_backend_buffer_type_t buft) {
+        auto buffer = ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft, tensor));
+        GGML_ASSERT(buffer);
+        ggml_backend_tensor_alloc(buffer, tensor, ggml_backend_buffer_get_base(buffer));
+        buffers.push_back(buffer);
+    };
+    ggml_tensor * host_banks[3]{};
+    ggml_tensor * gpu_banks[3]{};
+    for (int b = 0; b < 3; ++b) {
+        const int columns = b == 2 ? hidden : width;
+        const int rows = b == 2 ? width : hidden;
+        const ggml_type type = mixed_quant
+                ? (b == 2 ? GGML_TYPE_Q5_K : GGML_TYPE_Q4_K)
+                : GGML_TYPE_Q4_0;
+        const char * role = b == 2 ? "down" : b == 1 ? "gate" : "up";
+        host_banks[b] = ggml_new_tensor_3d(sources, type, columns, rows, experts);
+        ggml_format_name(host_banks[b], "blk.0.ffn_%s_exps.weight", role);
+        allocate(host_banks[b], ggml_backend_cuda_host_buffer_type());
+        ggml_backend_buffer_set_usage(host_banks[b]->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::vector<float> values(ggml_nelements(host_banks[b]));
+        for (size_t i = 0; i < values.size(); ++i)
+            values[i] = 0.015f * (int((i * 13 + size_t(b * 7)) % 31) - 15);
+        std::vector<uint8_t> quantized(ggml_nbytes(host_banks[b]));
+        ggml_quantize_chunk(type, values.data(), quantized.data(), 0,
+                ggml_nrows(host_banks[b]), columns, nullptr, nullptr);
+        ggml_backend_tensor_set(host_banks[b], quantized.data(), 0, quantized.size());
+        if (prefetch) {
+            ggml_moe_prefetch_register_mapping(host_banks[b]->data, ggml_nbytes(host_banks[b]));
+        }
+        gpu_banks[b] = ggml_new_tensor_3d(sources, type, columns, rows, experts);
+        allocate(gpu_banks[b], ggml_backend_cuda_buffer_type(0));
+        ggml_backend_tensor_set(gpu_banks[b], quantized.data(), 0, quantized.size());
+    }
+
+    auto * act = ggml_new_tensor_3d(sources, GGML_TYPE_F32, width, 1, tokens);
+    auto * ids = ggml_new_tensor_2d(sources, GGML_TYPE_I32, top_k, tokens);
+    auto * weights = ggml_new_tensor_3d(sources, GGML_TYPE_F32, 1, top_k, tokens);
+    for (auto * tensor : {act, ids, weights}) allocate(tensor, ggml_backend_cuda_host_buffer_type());
+    ggml_set_input(ids); ggml_set_input(act); ggml_set_input(weights);
+    std::vector<float> activation(width * tokens), scaling(top_k * tokens);
+    for (int token = 0; token < tokens; ++token) {
+        for (int i = 0; i < width; ++i)
+            activation[token * width + i] = 0.07f * ((i + token * 3) % 17 - 8);
+        for (int row = 0; row < top_k; ++row)
+            scaling[token * top_k + row] = float(row + 1 + token) / 36;
+    }
+    ggml_backend_tensor_set(act, activation.data(), 0, ggml_nbytes(act));
+    ggml_backend_tensor_set(weights, scaling.data(), 0, ggml_nbytes(weights));
+    int32_t route[top_k * tokens] = {
+        0, 0, 1, -1,
+        2, 2, 2, 2,
+        1, 3, -1, 3,
+        4, 5, 6, 7,
+    };
+    ggml_backend_tensor_set(ids, route, 0, ggml_nbytes(ids));
+    auto * up = ggml_moe_up_gate(sources, host_banks[0], host_banks[1], act, ids, GGML_UNARY_OP_SILU);
+    auto * down = ggml_mul_mat_id(sources, host_banks[2], up, ids);
+    // Model graphs may put no-op views after DOWN in the same scheduler split.
+    auto * down_view = ggml_reshape_3d(sources, down, width, top_k * tokens, 1);
+    auto * weights_view = ggml_reshape_3d(sources, weights, 1, top_k * tokens, 1);
+    auto * output = ggml_mul(sources, down_view, weights_view);
+    ggml_set_output(output);
+    auto * graph = ggml_new_graph_custom(sources, 64, false);
+    ggml_build_forward_expand(graph, output);
+    check(ggml_backend_sched_alloc_graph(sched, graph), "four-token background graph allocates");
+    check(sched->moe_ffn && sched->moe_ffn->graph_tasks.size() == 2,
+            "four-token complete FFN enters the private scheduler path");
+    check(ggml_backend_sched_graph_compute_async(sched, graph) == GGML_STATUS_SUCCESS,
+            "initial four-token resident window computes");
+
+    if (sched->moe_ffn) {
+        auto & f = *sched->moe_ffn;
+        auto * task = f.tasks[0].get();
+        check(f.background_policy == background && f.cache != nullptr,
+                "selected policy allocates the capped resident cache");
+        if (background) check(f.adaptive_policy && f.upload_staging != nullptr,
+                "background policy allocates the bounded upload path");
+        check(f.allocation_bytes <= 1024 * 1024, "resident cache stays within its explicit cap");
+        size_t staging_bound = 0;
+        for (const auto & group : f.groups) {
+            size_t bytes = 0;
+            for (size_t stride : group.strides) bytes += stride;
+            staging_bound = std::max(staging_bound, bytes);
+        }
+        if (background) check(f.upload_staging && ggml_backend_buffer_get_size(f.upload_staging) <= staging_bound,
+                "background upload staging stays bounded to one expert");
+
+        // Change the scheduler's bank identity before collecting the first
+        // asynchronous promotion. The old source remains alive until its DMA
+        // completes, and its slot must not be committed for the replacement.
+        if (background) {
+            ggml_tensor replacement = *host_banks[0];
+            task->banks[0] = &replacement;
+            ggml_backend_sched_synchronize(sched);
+            check(f.promotions == 0 && f.fills == 0 && f.groups[0].slot_index.empty(),
+                    "completed promotion is discarded after a bank replacement");
+            task->banks[0] = host_banks[0];
+        }
+
+        auto native = [&](ggml_backend_t backend, const int32_t * route_values) {
+            auto * ctx = ggml_init({4 * 1024 * 1024, nullptr, true});
+            auto * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 1, tokens);
+            auto * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, tokens);
+            auto * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, top_k, tokens);
+            auto ** banks = backend == cuda ? gpu_banks : host_banks;
+            auto * nup = ggml_moe_up_gate(ctx, banks[0], banks[1], a, r, GGML_UNARY_OP_SILU);
+            auto * ndown = ggml_mul_mat_id(ctx, banks[2], nup, r);
+            auto * ndown_view = ggml_reshape_3d(ctx, ndown, width, top_k * tokens, 1);
+            auto * w_view = ggml_reshape_3d(ctx, w, 1, top_k * tokens, 1);
+            auto * nout = ggml_mul(ctx, ndown_view, w_view);
+            auto * ng = ggml_new_graph_custom(ctx, 64, false);
+            ggml_build_forward_expand(ng, nout);
+            auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            GGML_ASSERT(buffer);
+            ggml_backend_tensor_set(a, activation.data(), 0, ggml_nbytes(a));
+            ggml_backend_tensor_set(r, route_values, 0, ggml_nbytes(r));
+            ggml_backend_tensor_set(w, scaling.data(), 0, ggml_nbytes(w));
+            check(ggml_backend_graph_compute(backend, ng) == GGML_STATUS_SUCCESS,
+                    "four-token native numerical reference computes");
+            std::vector<float> result(ggml_nelements(nout));
+            ggml_backend_tensor_get(nout, result.data(), 0, ggml_nbytes(nout));
+            ggml_backend_buffer_free(buffer);
+            ggml_free(ctx);
+            return result;
+        };
+        auto expected_cpu = native(cpu, route);
+        auto expected_gpu = native(cuda, route);
+        for (int pass = 0; pass < 7; ++pass) {
+            check(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS,
+                    "four-token background window reuses the graph safely");
+            ggml_backend_sched_synchronize(sched);
+            f.finish_promotion();
+            std::vector<float> actual(ggml_nelements(output));
+            ggml_backend_tensor_get(output, actual.data(), 0, ggml_nbytes(output));
+            size_t bad = 0;
+            for (size_t j = 0; j < actual.size(); ++j) {
+                const size_t row = j / width;
+                const bool gpu_row = f.tasks[0]->route_gpu[row] >= 0;
+                const auto & expected = gpu_row ? expected_gpu : expected_cpu;
+                if (!(std::fabs(actual[j] - expected[j]) <= 1e-5f + 1e-5f * std::fabs(expected[j]))) ++bad;
+            }
+            check(bad == 0, "four-token mixed GPU/CPU rows match native numerical references");
+            check(f.slot_count() <= 2 * size_t(top_k), "background cache respects the two-window slot bound");
+        }
+        check(f.hits > 0 && f.cpu_refs > 0 && f.gpu_refs > 0,
+                "duplicate routes exercise mixed resident hits and CPU misses across tokens");
+        if (background) check(f.promotions > 0 && f.host_bytes > 0,
+                "background worker completes bounded host-to-device promotions");
+        else {
+            check(f.slot_count() == 8, "cold batched LRU uses the focused eight-slot capacity");
+            check(f.fills > 0 && f.hits > 0 && f.host_bytes > 0,
+                    "cold batched LRU uploads experts immediately and reuses them");
+            std::vector<int> protected_experts;
+            for (int expert = 0; expert < 7; ++expert) {
+                const auto found = f.groups[0].slot_index.find(uint64_t(expert));
+                if (found != f.groups[0].slot_index.end()) protected_experts.push_back(expert);
+            }
+            check(protected_experts.size() == 7 && f.groups[0].slot_index.find(uint64_t(7)) != f.groups[0].slot_index.end(),
+                    "cold batched LRU fills eight experts before the protection check");
+            const int32_t protected_route[top_k * tokens] = {
+                0, 1, 2, 3,
+                4, 5, 6, 8,
+                0, 1, 8, 9,
+                2, 3, 6, 9,
+            };
+            expected_cpu = native(cpu, protected_route);
+            expected_gpu = native(cuda, protected_route);
+            ggml_backend_tensor_set(ids, protected_route, 0, ggml_nbytes(ids));
+            const auto evictions_before = f.evictions;
+            check(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS,
+                    "batched LRU executes a full working set with two cold misses");
+            check(f.evictions == evictions_before + 1,
+                    "eight-slot batched LRU evicts one inactive slot for two misses");
+            for (int expert : protected_experts) {
+                check(f.groups[0].slot_index.find(uint64_t(expert)) != f.groups[0].slot_index.end(),
+                        "batched LRU protects every unique hit from same-window eviction");
+            }
+            std::vector<float> actual(ggml_nelements(output));
+            ggml_backend_tensor_get(output, actual.data(), 0, ggml_nbytes(output));
+            size_t bad = 0;
+            for (size_t j = 0; j < actual.size(); ++j) {
+                const size_t row = j / width;
+                const bool gpu_row = f.tasks[0]->route_gpu[row] >= 0;
+                const auto & expected = gpu_row ? expected_gpu : expected_cpu;
+                if (!(std::fabs(actual[j] - expected[j]) <= 1e-5f + 1e-5f * std::fabs(expected[j]))) ++bad;
+            }
+            check(bad == 0, "cold batched LRU mixed hits and misses match native numerical references");
+        }
+
+        // Force the private UP/DOWN split validator down its failure path and
+        // check that the public scheduler compute API propagates the error.
+        bool failure_injected = false;
+        for (int split = 0; split + 1 < sched->n_splits; ++split) {
+            if (sched->splits[split].graph.n_nodes == 0 ||
+                    sched->splits[split + 1].graph.n_nodes == 0 ||
+                    sched->splits[split].graph.nodes[0] != task->up ||
+                    sched->splits[split + 1].graph.nodes[0] != task->down) continue;
+            const int original_backend = sched->splits[split + 1].backend_id;
+            sched->splits[split + 1].backend_id = (original_backend + 1) % sched->n_backends;
+            const auto status = ggml_backend_sched_graph_compute(sched, graph);
+            sched->splits[split + 1].backend_id = original_backend;
+            check(status == GGML_STATUS_FAILED,
+                    "invalid complete-FFN split status propagates through scheduler compute");
+            failure_injected = true;
+            break;
+        }
+        check(failure_injected, "failure propagation fixture locates the complete-FFN split pair");
+
+        if (background) {
+            const uint64_t promotions = f.promotions;
+            std::vector<int> one_expert{6}, missing{0}, no_positions{-1};
+            ggml_backend_sched_moe_ffn_promote(f, *task, one_expert, missing, no_positions);
+            f.clear_cache();
+            check(f.promotions == promotions + 1 && f.cache == nullptr && f.slot_count() == 0,
+                    "cache teardown waits for the outstanding promotion before releasing cache storage");
+        }
+    }
+    ggml_backend_sched_free(sched);
+    if (prefetch) {
+        for (auto * bank : host_banks) ggml_moe_prefetch_unregister_mapping(bank->data);
+        ggml_moe_prefetch_set_n_threads(0);
+    }
+    for (auto buffer : buffers) ggml_backend_buffer_free(buffer);
+    ggml_free(sources);
+    ggml_backend_free(cpu);
+    ggml_backend_free(cuda);
+    if (had_old_policy) setenv("GGML_MOE_RESIDENT_POLICY", old_policy.c_str(), 1);
+    else unsetenv("GGML_MOE_RESIDENT_POLICY");
+}
+#endif
+
+#ifdef GGML_USE_CUDA
 static void test_cuda_budget_cap() {
     auto * cuda = ggml_backend_cuda_init(0, nullptr, nullptr);
     check(cuda != nullptr, "budget cap CUDA backend initializes");
@@ -1148,29 +1512,98 @@ static void test_layout_capacity() {
         f.tasks.emplace_back(new ggml_backend_sched_moe_ffn::task);
         f.tasks.back()->group = group;
     }
-    check(f.plan_cache(1200, 2), "mixed layouts fit their proportional shares");
+    check(f.plan_cache(1200, 2, 32), "mixed layouts fit their proportional shares");
     check(f.groups[0].slots.size() == 6 && f.groups[1].slots.size() == 3,
             "equal host-weight shares produce different whole-expert capacities");
     check(f.allocation_bytes == 1200, "group allocations obey the aggregate budget");
     f.clear_cache();
-    check(f.plan_cache(1251, 2) && f.allocation_bytes <= 1251,
+    check(f.plan_cache(1251, 2, 32) && f.allocation_bytes <= 1251,
             "fractional group shares round down within the cap");
     f.clear_cache();
-    check(!f.plan_cache(799, 2), "undersized layout working set safely rejects residency");
+    check(!f.plan_cache(799, 2, 32), "undersized layout working set safely rejects residency");
     f.clear_cache();
     f.groups.resize(3); // An obsolete layout with no layers gets no allocation.
     f.groups[2].strides[0] = 100000;
-    check(f.plan_cache(1200, 2) && f.groups[2].slots.empty() && f.allocation_bytes == 1200,
+    check(f.plan_cache(1200, 2, 32) && f.groups[2].slots.empty() && f.allocation_bytes == 1200,
             "inactive layouts do not consume the shared budget");
     f.clear_cache();
     f.groups.resize(1);
     f.tasks.resize(1);
-    check(f.plan_cache(5000, 2, 4) && f.slot_count() == 16,
-            "shared mode preserves the model-wide two-working-set bound");
+    check(f.plan_cache(5000, 2, 32, 4) && f.slot_count() == 50 && f.allocation_bytes == 5000,
+            "shared mode uses budget beyond two routed working sets");
     f.clear_cache();
-    check(f.plan_cache(5000, 2) && f.slot_count() == 4,
-            "layout mode bounds capacity by its member layers");
+    check(f.plan_cache(5000, 2, 32) && f.slot_count() == 32 && f.allocation_bytes == 3200,
+            "layout mode bounds capacity by its actual member experts");
+    f.clear_cache();
+    check(!f.plan_cache(5000, 0, 32) && !f.plan_cache(5000, 3, 2),
+            "invalid top-k and expert-count combinations safely reject residency");
 }
+
+#if defined(__linux__)
+static void test_mmap_prefetch() {
+    constexpr size_t expert_bytes = 1024 * 1024;
+    constexpr size_t mapping_bytes = 4 * expert_bytes;
+    char path[] = "/tmp/test-moe-prefetch-XXXXXX";
+    const int fd = mkstemp(path);
+    check(fd >= 0, "prefetch fixture creates a temporary mmap file");
+    if (fd < 0) return;
+    unlink(path);
+    check(ftruncate(fd, mapping_bytes) == 0, "prefetch fixture sizes its mmap file");
+    auto * mapped = mmap(nullptr, mapping_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    check(mapped != MAP_FAILED, "prefetch fixture maps file-backed expert banks");
+    if (mapped == MAP_FAILED) return;
+    // Establish initialized file contents, then drop these pages so the worker
+    // must populate the selected expert ranges from the registered mapping.
+    memset(mapped, 0x5a, mapping_bytes);
+    check(madvise(mapped, mapping_bytes, MADV_DONTNEED) == 0,
+            "prefetch fixture starts with cold mapped pages");
+
+    auto * ctx = ggml_init({1024 * 1024, nullptr, true});
+    auto * bank = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, expert_bytes / sizeof(float), 1, 4);
+    auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 1);
+    int32_t route[] = {1, 3};
+    ids->data = route;
+    bank->data = mapped;
+    ggml_tensor node{};
+    node.op = GGML_OP_MOE_FUSED_UP_GATE;
+    node.src[0] = bank;
+    node.src[3] = ids;
+
+    ggml_moe_prefetch_register_mapping(mapped, mapping_bytes);
+    ggml_moe_prefetch_set_n_threads(1);
+    check(ggml_moe_prefetch_enabled(), "one-worker mmap prefetch pool starts");
+
+    // A device-side IDs tensor has no host mapping until the scheduler's async
+    // copy completes. The hook must safely ignore that state without reading it.
+    ids->data = nullptr;
+    ggml_moe_prefetch_new_epoch();
+    ggml_moe_prefetch_node(&node);
+    ids->data = route;
+
+    ggml_moe_prefetch_new_epoch();
+    ggml_moe_prefetch_node(&node);
+    ggml_moe_prefetch_wait(bank);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    std::vector<unsigned char> pages(mapping_bytes / size_t(page_size));
+    check(mincore(mapped, mapping_bytes, pages.data()) == 0,
+            "prefetch fixture can inspect mapped page residency");
+    if (!pages.empty()) {
+        const size_t pages_per_expert = expert_bytes / size_t(page_size);
+        const bool selected_resident = (pages[pages_per_expert] & 1) &&
+                (pages[pages_per_expert * 2 - 1] & 1) &&
+                (pages[pages_per_expert * 3] & 1) &&
+                (pages[pages_per_expert * 4 - 1] & 1);
+        check(selected_resident,
+                "prefetch worker populates only the selected file-backed expert ranges");
+    }
+
+    ggml_moe_prefetch_unregister_mapping(mapped);
+    ggml_moe_prefetch_set_n_threads(0);
+    ggml_free(ctx);
+    munmap(mapped, mapping_bytes);
+}
+#endif
 
 int main(int argc, char ** argv) {
     test_layout_capacity();
@@ -1200,6 +1633,33 @@ int main(int argc, char ** argv) {
         check(false, "CUDA layout test requires a CUDA build");
 #endif
     }
+    if (argc > 1 && strcmp(argv[1], "--cuda-background") == 0) {
+#ifdef GGML_USE_CUDA
+        test_background_window();
+        test_background_window(true);
+#else
+        check(false, "CUDA background test requires a CUDA build");
+#endif
+    }
+    if (argc > 1 && strcmp(argv[1], "--cuda-batch-lru") == 0) {
+#ifdef GGML_USE_CUDA
+        test_background_window(false, "lru");
+#else
+        check(false, "CUDA batch LRU test requires a CUDA build");
+#endif
+    }
+    if (argc > 1 && strcmp(argv[1], "--cuda-scan-collision") == 0) {
+#ifdef GGML_USE_CUDA
+        test_scan_address_collision();
+#else
+        check(false, "CUDA scanner collision test requires a CUDA build");
+#endif
+    }
+#if defined(__linux__)
+    if (argc > 1 && strcmp(argv[1], "--prefetch-mmap") == 0) {
+        test_mmap_prefetch();
+    }
+#endif
     if (argc > 1 && strcmp(argv[1], "--cuda") == 0) {
 #ifdef GGML_USE_CUDA
         test_cuda_budget_cap();

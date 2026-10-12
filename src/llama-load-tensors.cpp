@@ -284,7 +284,10 @@ create_tensors_helper::create_tensors_helper(llama_model_loader & _ml, llama_mod
         auto buft = llama_default_buffer_type_cpu(true);
         if (model.split_mode == LLAMA_SPLIT_MODE_ATTN || model.split_mode == LLAMA_SPLIT_MODE_GRAPH || ml.ncmoe >= n_layer || model.devices.size() < 2) {
             const auto tn = LLM_TN(model.arch);
-            int last_layer = n_layer - model.hparams.nextn_predict_layers;
+            // The optional MTP memory path includes predictor banks on CPU.
+            // Bare residency preserves ordinary predictor placement.
+            int last_layer = model.moe_resident_mtp && ml.ncmoe >= n_layer
+                    ? n_layer : n_layer - model.hparams.nextn_predict_layers;
             int ndone = 0;
             for (int i = last_layer-1; i >= 0; --i) {
                 auto d_name = tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i);

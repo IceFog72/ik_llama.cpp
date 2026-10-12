@@ -4923,6 +4923,12 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                 if (ret == user_cancel) {
                     LLAMA_LOG_INFO("Decode process is cancelled by user.\n");
                 }
+                else if (ret == -4) {
+                    LOG_ERROR("backend graph computation failed", {
+                        {"i", i},
+                        {"ret", ret},
+                    });
+                }
                 else {
                     // if you get here, it means the KV cache is full - try increasing it via the context size
                     LOG_ERROR("failed to decode the batch: KV cache is full - try increasing it via the context size", {
@@ -4944,7 +4950,9 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                     else {
                         slot.release();
                         LLAMA_LOG_INFO("n_past = %d\n", (int)slot.cache_tokens.size());
-                        send_error(slot, "Input prompt is too big compared to KV size. Please try increasing KV size.");
+                        send_error(slot, ret == -4
+                            ? "Backend graph computation failed. Check the server log for details."
+                            : "Input prompt is too big compared to KV size. Please try increasing KV size.");
                     }
                 }
                 break; // break loop of n_batch

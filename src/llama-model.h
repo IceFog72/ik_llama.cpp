@@ -612,6 +612,8 @@ struct llama_model {
     int n_gpu_layers;
 
     bool mtp; // use mtp if is supported by the Model
+    bool moe_resident = false; // residency optimizations requested at model load, shared by target and embedded predictor
+    bool moe_resident_mtp = false; // explicitly selected MTP shortcuts, shared by target and embedded predictor
     bool swa_compress = false; // value the cache-size fit was computed with
 
     std::vector<rpc_device> rpc_servers;

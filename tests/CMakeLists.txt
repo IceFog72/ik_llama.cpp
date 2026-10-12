@@ -163,6 +163,10 @@ if (NOT WIN32)
     target_link_libraries(test-moe-resident PRIVATE ggml Threads::Threads)
     llama_test(test-moe-resident)
 
+    # Manual model-backed check for embedded MTP output/state correctness.
+    # Intentionally not registered with CTest: it requires a local MTP GGUF.
+    llama_build(test-mtp-output.cpp)
+
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API
     #llama_target_and_test(test-sampling.cpp)
     #llama_target_and_test(test-grammar-parser.cpp)

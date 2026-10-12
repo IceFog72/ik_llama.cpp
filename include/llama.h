@@ -441,6 +441,8 @@ extern "C" {
         bool defer_experts;    // defer expert mmap residency to speed up model loading (Linux only)
         bool defer_ple;        // keep sparse tables (PLE, engram) on the file instead of resident in memory (Linux and Windows only)
         bool swa_compress;     // must match llama_context_params::swa_compress; the fit also assumes that context's n_ubatch
+        bool moe_resident;     // model loaded for residency; also set the context's residency mode
+        bool moe_resident_mtp; // opt into MTP memory/graph shortcuts; requires moe_resident (default: false)
     };
 
     // NOTE: changing the default values of parameters marked as [EXPERIMENTAL] may cause crashes or incorrect results in certain configurations
@@ -535,6 +537,12 @@ extern "C" {
         // pinned to cpu_affinity[t % n_cpu_affinity], NULL = no pinning
         const int32_t * cpu_affinity;
         int32_t         n_cpu_affinity;
+
+        // Opt-in resident complete-FFN execution; active only with moe_resident = -1.
+        uint32_t moe_resident_options; // ggml_moe_resident_option bit mask
+        enum ggml_moe_resident_cache_policy moe_resident_cache_policy;
+        const char * moe_resident_profile;      // optional "layer expert count" input
+        const char * moe_resident_profile_save; // optional learned-count output
     };
 
     // model quantization parameters
@@ -1123,6 +1131,8 @@ extern "C" {
     // Positive return values does not mean a fatal error, but rather a warning.
     //   0 - success
     //   1 - could not find a KV slot for the batch (try reducing the size of the batch or increase the context)
+    //  -3 - computation cancelled
+    //  -4 - backend graph computation failed; outputs are unavailable
     // < 0 - error
     LLAMA_API int32_t llama_decode(
             struct llama_context * ctx,

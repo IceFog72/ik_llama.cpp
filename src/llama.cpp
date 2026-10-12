@@ -5539,6 +5539,8 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
         model.hparams.vocab_only = params.vocab_only;
 
         model.mtp = params.mtp;
+        model.moe_resident = params.moe_resident;
+        model.moe_resident_mtp = params.moe_resident && params.moe_resident_mtp;
 
         ml.defer_ple = params.defer_ple;
 
@@ -5546,6 +5548,9 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             llm_load_arch(ml, model);
         } catch(const std::exception & e) {
             throw std::runtime_error("error loading model architecture: " + std::string(e.what()));
+        }
+        if (model.moe_resident_mtp && model.arch != LLM_ARCH_QWEN35MOE) {
+            throw std::runtime_error("resident MTP shortcuts are only supported for Qwen3.5 MoE");
         }
         try {
             llm_load_hparams(ml, model);
@@ -7124,7 +7129,13 @@ static size_t llama_output_reserve(llama_context & lctx, size_t n_outputs) {
     const bool has_embd   = lctx.is_encoding || (cparams.embeddings && (cparams.pooling_type == LLAMA_POOLING_TYPE_NONE)) || has_mtp;
 
     const size_t logits_size = has_logits ? n_vocab*n_outputs_max : 0;
-    const size_t embd_size   = has_embd   ?  n_embd*n_outputs_max : 0;
+    // MTP captures all hidden rows even when only the last row requests
+    // logits. Keep bounded hidden-state capacity separately from the much
+    // larger vocabulary projection. Full batch capacity also lets state
+    // loading restore hidden rows after it restores the selected logits.
+    const size_t embd_rows = has_mtp && lctx.model.moe_resident_mtp
+            ? std::max(n_outputs_max, size_t(n_batch)) : n_outputs_max;
+    const size_t embd_size = has_embd ? n_embd * embd_rows : 0;
 
     if (lctx.output_ids.empty()) {
         // init, never resized afterwards
@@ -7191,7 +7202,7 @@ static size_t llama_output_reserve(llama_context & lctx, size_t n_outputs) {
 }
 
 
-static void llama_graph_compute(
+static ggml_status llama_graph_compute(
         llama_context & lctx,
           ggml_cgraph * gf,
                   int   n_threads) {
@@ -7207,7 +7218,7 @@ static void llama_graph_compute(
         ggml_backend_cpu_set_moe_expert_prefetch(lctx.backend_cpu, lctx.cparams.prefetch_experts);
     }
 
-    ggml_backend_sched_graph_compute_async(lctx.sched, gf);
+    return ggml_backend_sched_graph_compute_async(lctx.sched, gf);
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(lctx.sched));
 }
@@ -7357,11 +7368,13 @@ static int llama_decode_internal(
 
     // reserve output buffer
     n_outputs_embd = has_mtp && cparams.mtp_op_type == MTP_OP_NONE ? n_tokens_all : n_outputs;
-    const size_t required_outputs = std::max<size_t>(n_outputs, n_outputs_embd);
+    const size_t required_outputs = lctx.model.moe_resident_mtp
+            ? n_outputs : std::max(n_outputs, n_outputs_embd);
     const bool is_dflash_decode = llm_arch_is_dflash_family(lctx.model.arch);
     const size_t reserved_outputs = llama_output_reserve(lctx, required_outputs);
-    if (reserved_outputs < required_outputs) {
-        LLAMA_LOG_ERROR("%s: could not reserve space for batch with %zu outputs\n", __func__, required_outputs);
+    if (reserved_outputs < required_outputs || (has_mtp && size_t(n_outputs_embd) * n_embd_output > lctx.embd_size)) {
+        LLAMA_LOG_ERROR("%s: could not reserve space for batch with %u logits and %u hidden rows\n",
+                __func__, n_outputs, n_outputs_embd);
         return -2;
     };
 
@@ -7661,8 +7674,9 @@ static int llama_decode_internal(
             // no output
             res = nullptr;
         }
-        else {
-            const bool has_mtp = llama_context_has_mtp_outputs(lctx);
+        // Earlier prompt microbatches may request no logits, while MTP still
+        // needs every hidden row to warm its predictor in token order.
+        if (lctx.n_outputs > 0 || (has_mtp && lctx.model.moe_resident_mtp)) {
             if (cparams.embeddings || has_mtp) {
                 if (has_mtp) {
                     for (int i = gf->n_nodes - 1; i >= 0; --i) {
@@ -7688,7 +7702,7 @@ static int llama_decode_internal(
             if (cparams.embeddings && lctx.model.hparams.nextn_predict_layers == 0 && !has_mtp) {
                 res = nullptr; // do not extract logits for embedding case
             } else {
-                if (!embd) { // do not extract embeddings when not needed
+                if (!embd && res) { // do not extract embeddings when not needed
                     GGML_ASSERT(strcmp(res->name, "result_output") == 0 && "missing result_output tensor");
                 }
             }
@@ -7707,7 +7721,13 @@ static int llama_decode_internal(
         tim1 = ggml_time_us();
 #endif
         //fprintf(stderr, "%s: invoking llama_graph_compute\n", __func__);
-        llama_graph_compute(lctx, gf, n_threads);
+        const auto compute_status = llama_graph_compute(lctx, gf, n_threads);
+        if (compute_status != GGML_STATUS_SUCCESS) {
+            llama_synchronize(&lctx);
+            lctx.n_outputs = 0;
+            LLAMA_LOG_ERROR("%s: graph compute failed with status %d\n", __func__, int(compute_status));
+            return compute_status == GGML_STATUS_ABORTED ? -3 : -4;
+        }
 
         if (llm_arch_is_dsv4(lctx.model.arch) &&
             lctx.cparams.mtp_op_type == MTP_OP_NONE &&
@@ -8104,7 +8124,13 @@ static int llama_encode_internal(
 
     llama_set_inputs(lctx, batch);
 
-    llama_graph_compute(lctx, gf, n_threads);
+    const auto compute_status = llama_graph_compute(lctx, gf, n_threads);
+    if (compute_status != GGML_STATUS_SUCCESS) {
+        llama_synchronize(&lctx);
+        lctx.n_outputs = 0;
+        LLAMA_LOG_ERROR("%s: graph compute failed with status %d\n", __func__, int(compute_status));
+        return compute_status == GGML_STATUS_ABORTED ? -3 : -4;
+    }
 
     // extract embeddings
     if (embd) {
@@ -8783,6 +8809,8 @@ struct llama_model_params llama_model_default_params() {
         /*.defer_experts               =*/ false,
         /*.defer_ple                   =*/ false,
         /*.swa_compress                =*/ false,
+        /*.moe_resident                =*/ false,
+        /*.moe_resident_mtp            =*/ false,
     };
 
 #ifdef GGML_USE_METAL
@@ -8870,6 +8898,10 @@ struct llama_context_params llama_context_default_params() {
         /*.dflash_query_capacity       =*/ 0,
         /*.cpu_affinity                =*/ nullptr,
         /*.n_cpu_affinity              =*/ 0,
+        /*.moe_resident_options        =*/ 0,
+        /*.moe_resident_cache_policy   =*/ GGML_MOE_RESIDENT_CACHE_ENV,
+        /*.moe_resident_profile        =*/ nullptr,
+        /*.moe_resident_profile_save   =*/ nullptr,
     };
 
     return result;
@@ -9201,6 +9233,19 @@ struct llama_context * llama_init_from_model(
                  struct llama_model * model,
         struct llama_context_params   params) {
 
+    constexpr uint32_t resident_options = GGML_MOE_RESIDENT_CPU_WORKERS | GGML_MOE_RESIDENT_EVENTS |
+            GGML_MOE_RESIDENT_GPU_DISPATCH | GGML_MOE_RESIDENT_CUDA_GRAPHS | GGML_MOE_RESIDENT_PIPELINE |
+            GGML_MOE_RESIDENT_VERIFICATION;
+    if ((params.moe_resident_options & ~resident_options) ||
+            params.moe_resident_cache_policy < GGML_MOE_RESIDENT_CACHE_ENV ||
+            params.moe_resident_cache_policy > GGML_MOE_RESIDENT_CACHE_BACKGROUND ||
+            ((params.moe_resident_options || params.moe_resident_cache_policy != GGML_MOE_RESIDENT_CACHE_ENV ||
+              (params.moe_resident_profile && *params.moe_resident_profile) ||
+              (params.moe_resident_profile_save && *params.moe_resident_profile_save)) &&
+             params.moe_resident > 0)) {
+        LLAMA_LOG_ERROR("%s: invalid resident execution options; auto residency is required\n", __func__);
+        return nullptr;
+    }
     if (params.moe_resident_mib < 0 ||
             uint64_t(params.moe_resident_mib) > SIZE_MAX / (1024 * 1024) ||
             (params.moe_resident_mib > 0 && params.moe_resident != -1)) {
@@ -9395,6 +9440,11 @@ struct llama_context * llama_init_from_model(
     cparams.moe_resident_mib = params.moe_resident_mib;
     cparams.moe_resident_zero_fill = params.moe_resident_zero_fill;
     cparams.moe_resident_grouping = params.moe_resident_grouping;
+    cparams.moe_resident_options = params.moe_resident < 0 ? params.moe_resident_options : 0;
+    cparams.moe_resident_cache_policy = params.moe_resident < 0
+            ? params.moe_resident_cache_policy : GGML_MOE_RESIDENT_CACHE_ENV;
+    cparams.moe_resident_profile = params.moe_resident < 0 && params.moe_resident_profile ? params.moe_resident_profile : "";
+    cparams.moe_resident_profile_save = params.moe_resident < 0 && params.moe_resident_profile_save ? params.moe_resident_profile_save : "";
     cparams.cuda_params      = params.cuda_params;
     cparams.mtp              = params.mtp;
     cparams.worst_graph_tokens = params.worst_case_tokens;
@@ -9566,8 +9616,15 @@ struct llama_context * llama_init_from_model(
     }
     if (cparams.moe_resident < 0) {
         LLAMA_LOG_INFO("%s: moe_resident profiler = %s\n", __func__,
-                cparams.moe_resident_zero_fill ? "new (zero fills allowed)" : "old (positive fills only)");
+                cparams.moe_resident_zero_fill ? "new (all misses may stay on CPU)" : "old (at least one GPU miss)");
         LLAMA_LOG_INFO("%s: moe_resident grouping = %s\n", __func__, cparams.moe_resident_grouping ? "layout" : "off");
+        LLAMA_LOG_INFO("%s: moe_resident experiments: cpu_workers=%d events=%d gpu_dispatch=%d cuda_graphs=%d pipeline=%d verification=%d mtp=%d\n",
+                __func__, bool(cparams.moe_resident_options & GGML_MOE_RESIDENT_CPU_WORKERS),
+                bool(cparams.moe_resident_options & GGML_MOE_RESIDENT_EVENTS),
+                bool(cparams.moe_resident_options & GGML_MOE_RESIDENT_GPU_DISPATCH),
+                bool(cparams.moe_resident_options & GGML_MOE_RESIDENT_CUDA_GRAPHS),
+                bool(cparams.moe_resident_options & GGML_MOE_RESIDENT_PIPELINE),
+                bool(cparams.moe_resident_options & GGML_MOE_RESIDENT_VERIFICATION), model->moe_resident_mtp);
     }
     if (cparams.moe_resident != 0) {
         LLAMA_LOG_INFO("%s: moe_resident = %s\n", __func__,
@@ -9924,6 +9981,13 @@ struct llama_context * llama_init_from_model(
                     model->hparams.n_layer, model->hparams.n_expert, model->hparams.n_expert_used);
             ggml_backend_sched_set_moe_resident_zero_fill(ctx->sched, cparams.moe_resident_zero_fill);
             ggml_backend_sched_set_moe_resident_grouping(ctx->sched, cparams.moe_resident_grouping);
+            ggml_backend_sched_set_moe_resident_options(ctx->sched, cparams.moe_resident_options, cparams.moe_resident_cache_policy);
+            if (!ggml_backend_sched_set_moe_resident_profile(ctx->sched,
+                    cparams.moe_resident_profile.c_str(), cparams.moe_resident_profile_save.c_str())) {
+                LLAMA_LOG_ERROR("%s: invalid MoE resident expert profile\n", __func__);
+                llama_free(ctx);
+                return nullptr;
+            }
             ggml_backend_sched_set_moe_resident_budget(ctx->sched, size_t(cparams.moe_resident_mib) * 1024 * 1024);
             ggml_backend_sched_set_moe_resident(ctx->sched, cparams.moe_resident);
 
@@ -9958,6 +10022,13 @@ struct llama_context * llama_init_from_model(
                             model->hparams.n_layer, model->hparams.n_expert, model->hparams.n_expert_used);
                     ggml_backend_sched_set_moe_resident_zero_fill(ctx->sched, cparams.moe_resident_zero_fill);
                     ggml_backend_sched_set_moe_resident_grouping(ctx->sched, cparams.moe_resident_grouping);
+                    ggml_backend_sched_set_moe_resident_options(ctx->sched, cparams.moe_resident_options, cparams.moe_resident_cache_policy);
+                    if (!ggml_backend_sched_set_moe_resident_profile(ctx->sched,
+                            cparams.moe_resident_profile.c_str(), cparams.moe_resident_profile_save.c_str())) {
+                        LLAMA_LOG_ERROR("%s: invalid MoE resident expert profile\n", __func__);
+                        llama_free(ctx);
+                        return nullptr;
+                    }
                     ggml_backend_sched_set_moe_resident_budget(ctx->sched, size_t(cparams.moe_resident_mib) * 1024 * 1024);
                     ggml_backend_sched_set_moe_resident(ctx->sched, cparams.moe_resident);
                     gf_success = ggml_backend_sched_reserve(ctx->sched, gf);
@@ -10020,23 +10091,19 @@ struct llama_context * llama_init_from_model(
         }
     }
 
-    if (cparams.mtp && (hparams.nextn_predict_layers > 0 || llm_arch_is_dsv4(model->arch))) {
+    if (!model->moe_resident_mtp && cparams.mtp &&
+            (hparams.nextn_predict_layers > 0 || llm_arch_is_dsv4(model->arch))) {
+        // Preserve ordinary MTP reservations unless its memory shortcuts
+        // were explicitly selected. That path reserves selected logits and
+        // bounded hidden rows lazily in llama_output_reserve instead.
         const auto n_batch = cparams.n_batch;
         const auto n_vocab = hparams.n_vocab;
-        const auto n_embd  = llama_output_embd_width(*ctx);
-
-        const size_t logits_size = n_vocab*n_batch;
-        const size_t embd_size   = n_embd*n_batch;
-
-        if (ctx->output_ids.empty()) {
-            // init, never resized afterwards
-            ctx->output_ids.resize(n_batch);
-        }
-
+        const auto n_embd = llama_output_embd_width(*ctx);
+        const size_t logits_size = n_vocab * n_batch;
+        const size_t embd_size = n_embd * n_batch;
+        if (ctx->output_ids.empty()) ctx->output_ids.resize(n_batch);
         const size_t prev_size = ctx->buf_output ? ggml_backend_buffer_get_size(ctx->buf_output) : 0;
-        const size_t new_size  = (logits_size + embd_size) * sizeof(float);
-
-        // alloc only when more than the current capacity is required
+        const size_t new_size = (logits_size + embd_size) * sizeof(float);
         if (!ctx->buf_output || prev_size < new_size) {
             if (ctx->buf_output) {
                 ggml_backend_buffer_free(ctx->buf_output);
@@ -10044,10 +10111,10 @@ struct llama_context * llama_init_from_model(
                 ctx->logits = nullptr;
                 ctx->embd = nullptr;
             }
-
             ctx->buf_output = ggml_backend_buft_alloc_buffer(llama_default_buffer_type_cpu(true), new_size);
-            if (ctx->buf_output == nullptr) {
-                LLAMA_LOG_ERROR("%s: failed to allocate output buffer of size %.2f MiB\n", __func__, new_size / (1024.0 * 1024.0));
+            if (!ctx->buf_output) {
+                LLAMA_LOG_ERROR("%s: failed to allocate output buffer of size %.2f MiB\n",
+                        __func__, new_size / (1024.0 * 1024.0));
             }
         }
     }

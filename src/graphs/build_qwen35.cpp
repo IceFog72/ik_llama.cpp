@@ -64,7 +64,31 @@ ggml_cgraph * llm_build_context::build_qwen35moe() {
             inpL = cur;
         }
 
-        cur = build_output(lctx, ctx0, inpL, model.output, model.output_norm, cb);
+        if (model.moe_resident_mtp && cparams.mtp && n_outputs < n_tokens &&
+                !model.output->extra && model.output_norm && !model.output_norm->extra) {
+            // MTP needs every normalized hidden row, but prefill generally
+            // requests logits only for the final token. Select output rows
+            // after publishing the full hidden tensor, before the vocabulary
+            // projection. Split output weights retain the existing path.
+            cur = llm_build_norm(ctx0, inpL, hparams, model.output_norm, nullptr, LLM_NORM_RMS, cb, -1);
+            cb(cur, "result_norm", -1);
+            // Hidden readback happens after the whole graph. GET_ROWS ends
+            // its ordinary lifetime before the vocabulary projection, so the
+            // allocator must retain it as an output rather than recycle it.
+            ggml_set_output(cur);
+            if (n_outputs > 0) {
+                cur = ggml_get_rows(ctx0, cur, build_inp_out_ids());
+                cb(cur, "output_rows", -1);
+                cur = build_output(lctx, ctx0, cur, model.output, cb);
+            } else {
+                // Leading prompt microbatches need hidden rows for MTP, but
+                // no vocabulary projection. Keep a distinct named output view
+                // so result_norm remains discoverable by hidden readback.
+                cur = ggml_reshape_2d(ctx0, cur, cur->ne[0], cur->ne[1]);
+            }
+        } else {
+            cur = build_output(lctx, ctx0, inpL, model.output, model.output_norm, cb);
+        }
         cb(cur, "result_output", -1);
     }
 
@@ -148,9 +172,6 @@ struct ggml_tensor * llm_build_context::build_qwen35moe_mtp(
 
     const int il = hparams.n_layer - 1;
 
-    struct ggml_tensor * KQ_mask = build_inp_KQ_mask();
-    struct ggml_tensor * inp_out_ids = (n_tokens > 1 && n_outputs < n_tokens) ? build_inp_out_ids() : nullptr;
-
     ggml_tensor * token_emb = build_inp_embd_mtp(model.tok_embd);
 
     ggml_tensor * cur = build_mtp_input(mtp_layer, prev_embeddings, token_emb, il, "mtp_fused");
@@ -168,6 +189,49 @@ struct ggml_tensor * llm_build_context::build_qwen35moe_mtp(
         GGML_ABORT("Missing attention weights for MTP layer");
     }
 
+    if (model.moe_resident_mtp && cparams.mtp_op_type == MTP_OP_WARMUP &&
+            !mtp_layer.wk->extra && !mtp_layer.wv->extra &&
+            (!mtp_layer.attn_norm || !mtp_layer.attn_norm->extra) &&
+            (!mtp_layer.attn_k_norm || !mtp_layer.attn_k_norm->extra) &&
+            !kv_self.k_l[il]->extra && !kv_self.v_l[il]->extra) {
+        // As in PolyStrata's block_rows(), warmup only writes the rows a
+        // later draft reads. Q, attention output, FFN and head are unused.
+        if (mtp_layer.attn_norm) {
+            cur = llm_build_norm(ctx0, cur, hparams, mtp_layer.attn_norm, nullptr, LLM_NORM_RMS, cb, il);
+            cb(cur, "attn_norm", il);
+        }
+        auto Kcur = llm_build_lora_mm(lctx, ctx0, mtp_layer.wk, cur);
+        auto Vcur = llm_build_lora_mm(lctx, ctx0, mtp_layer.wv, cur);
+        cb(Kcur, "Kcur", il);
+        cb(Vcur, "Vcur", il);
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, Kcur->ne[0] / n_embd_head, n_tokens);
+        if (mtp_layer.attn_k_norm) {
+            Kcur = llm_build_norm(ctx0, Kcur, hparams, mtp_layer.attn_k_norm, nullptr, LLM_NORM_RMS, cb, il);
+            cb(Kcur, "Kcur_normed", il);
+        }
+        int sections[GGML_MROPE_SECTIONS];
+        std::copy_n(hparams.rope_sections.begin(), GGML_MROPE_SECTIONS, sections);
+        const float freq_base = hparams.has_rope_freq_base_per_layer
+                ? hparams.rope_freq_base_per_layer[il] : cparams.rope_freq_base;
+        Kcur = ggml_rope_multi(ctx0, Kcur, inp_pos, nullptr,
+                hparams.rope_n_rot(il), sections, rope_type, n_ctx_orig, freq_base, hparams.rope_freq_scale_train,
+                ext_factor, attn_factor, beta_fast, beta_slow);
+        cb(Kcur, "Kcur_roped", il);
+        if (cparams.k_cache_hadamard) {
+            if (int size = model.hadamard_size_k(il); size > 0) Kcur = ggml_hadamard(ctx0, Kcur, size);
+        }
+        if (cparams.v_cache_hadamard) {
+            if (int size = model.hadamard_size_v(il); size > 0) Vcur = ggml_hadamard(ctx0, Vcur, size);
+        }
+        llm_build_kv_store(lctx, ctx0, hparams, cparams, kv_self, gf, Kcur, Vcur,
+                n_tokens, kv_self.is_compacted(il) ? swa_head : kv_head, cb, il);
+        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0], cur->ne[1]);
+        cb(cur, "result_output", -1);
+        return cur;
+    }
+
+    struct ggml_tensor * KQ_mask = build_inp_KQ_mask();
+
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
     cur = build_std_attention(gf, mtp_layer.attn_norm, cur,
@@ -175,6 +239,16 @@ struct ggml_tensor * llm_build_context::build_qwen35moe_mtp(
             KQ_mask, nullptr, nullptr,
             kq_scale, 0.0f, 0, il, true, false, true, false, true, nullptr);
 
+    if (model.moe_resident_mtp && cparams.mtp_op_type == MTP_OP_WARMUP) {
+        // Future draft tokens read the predictor's attention KV, not the
+        // prompt tokens' FFN output. Warmup reads back neither logits nor
+        // embeddings, so the expert FFN and vocabulary head are unnecessary.
+        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0], cur->ne[1]);
+        cb(cur, "result_output", -1);
+        return cur;
+    }
+
+    struct ggml_tensor * inp_out_ids = (n_tokens > 1 && n_outputs < n_tokens) ? build_inp_out_ids() : nullptr;
     if (inp_out_ids) {
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     }

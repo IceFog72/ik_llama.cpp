@@ -29,6 +29,15 @@
 #include <condition_variable>
 #include <mutex>
 #include <memory>
+#include <functional>
+#include <exception>
+#include <atomic>
+#include <fstream>
+#include <sstream>
+#include <filesystem>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #include <unordered_map>
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
@@ -891,7 +900,8 @@ GGML_CALL static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backe
     GGML_UNUSED(backend);
 }
 
-GGML_CALL static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+static enum ggml_status ggml_backend_cpu_graph_compute_executor(ggml_backend_t backend,
+        struct ggml_cgraph * cgraph, ggml_compute_executor_fn executor, void * executor_data) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
     struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads);
@@ -913,7 +923,11 @@ GGML_CALL static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t 
     cplan.cpu_affinity        = cpu_ctx->cpu_affinity;
     cplan.n_cpu_affinity      = cpu_ctx->n_cpu_affinity;
 
-    return ggml_graph_compute(cgraph, &cplan);
+    return ggml_graph_compute_with_executor(cgraph, &cplan, executor, executor_data);
+}
+
+GGML_CALL static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    return ggml_backend_cpu_graph_compute_executor(backend, cgraph, nullptr, nullptr);
 }
 
 GGML_CALL static bool ggml_backend_cpu_supports_op(ggml_backend_t backend, const struct ggml_tensor * op) {
@@ -1256,6 +1270,89 @@ struct ggml_backend_sched_moe_decode {
     }
 };
 
+// One persistent native worker team per resident scheduler. Graph barriers use
+// ggml's atomic barrier, never an OpenMP barrier outside an OpenMP region.
+// The submitting thread is worker 0; all job pointers remain live until join.
+class ggml_moe_cpu_workers {
+    std::mutex mutex;
+    std::condition_variable posted, done;
+    std::vector<std::thread> threads;
+    ggml_compute_worker_fn worker = nullptr;
+    void * data = nullptr;
+    std::atomic<uint64_t> generation{0};
+    int active = 0, pending = 0;
+    bool stopping = false;
+public:
+    void ensure(int n_threads) {
+        std::lock_guard<std::mutex> lock(mutex);
+        GGML_ASSERT(pending == 0);
+        while (int(threads.size()) + 1 < n_threads) {
+            const int ith = int(threads.size()) + 1;
+            const uint64_t initial = generation.load(std::memory_order_relaxed);
+            threads.emplace_back([this, ith, initial] {
+                uint64_t seen = initial;
+                std::unique_lock<std::mutex> lock(mutex);
+                for (;;) {
+                    // Expert layers arrive close together. Briefly poll one
+                    // read-only generation cache line, then park between requests.
+                    lock.unlock();
+                    for (int spin = 0; spin < 20000; ++spin) {
+                        if (generation.load(std::memory_order_acquire) != seen) break;
+#if defined(__i386__) || defined(__x86_64__)
+                        __asm__ __volatile__("pause");
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+                        _mm_pause();
+#elif defined(__aarch64__)
+                        __asm__ __volatile__("yield");
+#else
+                        std::this_thread::yield();
+#endif
+                    }
+                    lock.lock();
+                    posted.wait(lock, [&] {
+                        return stopping || generation.load(std::memory_order_acquire) != seen;
+                    });
+                    if (stopping) break;
+                    seen = generation.load(std::memory_order_relaxed);
+                    if (ith >= active) continue;
+                    const auto fn = worker;
+                    void * const job = data;
+                    lock.unlock();
+                    fn(job, ith);
+                    lock.lock();
+                    if (--pending == 0) done.notify_one();
+                }
+            });
+        }
+    }
+    static void execute(void * pool, ggml_compute_worker_fn fn, void * data, int n_threads) {
+        static_cast<ggml_moe_cpu_workers *>(pool)->run(fn, data, n_threads);
+    }
+    void run(ggml_compute_worker_fn fn, void * job, int n_threads) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            GGML_ASSERT(pending == 0 && int(threads.size()) + 1 >= n_threads);
+            worker = fn; data = job; active = n_threads; pending = n_threads - 1;
+            generation.fetch_add(1, std::memory_order_release);
+        }
+        posted.notify_all();
+        fn(job, 0);
+        std::unique_lock<std::mutex> lock(mutex);
+        done.wait(lock, [&] { return pending == 0; });
+        worker = nullptr; data = nullptr;
+    }
+    ~ggml_moe_cpu_workers() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            GGML_ASSERT(pending == 0);
+            stopping = true;
+            generation.fetch_add(1, std::memory_order_release);
+        }
+        posted.notify_all();
+        for (auto & thread : threads) thread.join();
+    }
+};
+
 // Complete-expert slots are shared by layers with identical bank layouts.
 // Task descriptors have scheduler lifetime. Host I/O has a single owner, and
 // its completion event is waited before reuse or destruction.
@@ -1271,8 +1368,41 @@ struct ggml_backend_sched_moe_ffn {
         ggml_tensor * host_nodes[2]{}, * device_nodes[2]{};
         ggml_cgraph host_graph{}, device_graph{};
         std::vector<int32_t> route_gpu;
+        // Stable CUDA graph identity per layer and verification-window width.
+        // Slot IDs are device data, not part of the captured launch identity.
+        std::array<char, 16> graph_keys{};
+        // Host-only, bounded by this layer's expert count. Scores decay in
+        // layer visits, independently of the global resident-slot LRU clock.
+        struct usage { float recent = 0; uint32_t epoch = 0; };
+        std::vector<usage> expert_usage;
+        uint32_t usage_epoch = 0;
+        const void * usage_data[3]{};
+
+        float score(int expert) const {
+            if (expert < 0 || size_t(expert) >= expert_usage.size()) return 0;
+            const auto & use = expert_usage[expert];
+            if (!use.recent || use.epoch == usage_epoch) return use.recent;
+            return float(use.recent * std::exp2(-double(usage_epoch - use.epoch) / 128.0));
+        }
+        void observe(const std::vector<int> & experts, size_t n_expert) {
+            if (expert_usage.size() != n_expert) {
+                expert_usage.assign(n_expert, {});
+                usage_epoch = 0;
+            }
+            if (++usage_epoch == 0) {
+                std::fill(expert_usage.begin(), expert_usage.end(), usage{});
+                usage_epoch = 1;
+            }
+            // The caller supplies unique, valid IDs: duplicate routed rows
+            // must not masquerade as repeated visits for admission.
+            for (int expert : experts) {
+                const float recent = score(expert) + 1.0f;
+                expert_usage[expert] = {recent, usage_epoch};
+            }
+        }
     };
     struct slot {
+        static constexpr int loading_layer = -2;
         int layer = -1, expert = -1;
         const ggml_tensor * banks[3]{};
         const void * data[3]{};
@@ -1280,7 +1410,7 @@ struct ggml_backend_sched_moe_ffn {
     };
     struct timing {
         ggml_type types[3]{};
-        int64_t columns = 0, rows = 0;
+        int64_t columns = 0, rows = 0, tokens = 0;
         int32_t params[GGML_MAX_OP_PARAMS / sizeof(int32_t)]{};
         struct sample { int count = 0; double us = 0; };
         std::vector<std::vector<sample>> misses;
@@ -1302,12 +1432,51 @@ struct ggml_backend_sched_moe_ffn {
     std::vector<group> groups;
     std::vector<timing> timings;
     size_t allocation_bytes = 0;
+    struct profile_candidate { int layer, expert; size_t group, bytes; long double value; };
+    std::vector<profile_candidate> profile_selected;
+    std::vector<uint64_t> profile_prior, profile_uses;
+    std::string profile_save;
+    int profile_experts = 0;
+    uint64_t profile_preloaded = 0;
+    uint64_t prior(int layer, int expert) const {
+        if (layer < 0 || expert < 0 || expert >= profile_experts) return 0;
+        const size_t index = size_t(layer) * size_t(profile_experts) + size_t(expert);
+        return index < profile_prior.size() ? profile_prior[index] : 0;
+    }
+    long double profile_score(int layer, int expert) const {
+        if (layer < 0 || expert < 0 || expert >= profile_experts) return 0;
+        const size_t index = size_t(layer) * size_t(profile_experts) + size_t(expert);
+        return static_cast<long double>(prior(layer, expert)) +
+                (index < profile_uses.size() ? profile_uses[index] : 0);
+    }
+    void save_profile() const {
+        if (profile_save.empty() || profile_uses.empty()) return;
+        // Separate output is opt-in; never write the read-only input by default.
+        static std::atomic<uint64_t> sequence{0};
+        const std::string temporary = profile_save + ".tmp." + std::to_string(ggml_time_us()) +
+                "." + std::to_string(sequence.fetch_add(1));
+        std::ofstream output(temporary, std::ios::out | std::ios::trunc);
+        for (size_t i = 0; output && i < profile_uses.size(); ++i) {
+            const uint64_t previous = i < profile_prior.size() ? profile_prior[i] : 0;
+            const uint64_t count = previous + std::min(profile_uses[i], uint64_t(LLONG_MAX) - previous);
+            if (count) output << i / size_t(profile_experts) << ' ' << i % size_t(profile_experts) << ' ' << count << '\n';
+        }
+        output.flush();
+        const bool written = bool(output);
+        output.close();
+        std::error_code error;
+        if (written && !output.fail()) std::filesystem::rename(temporary, profile_save, error);
+        if (!written || output.fail() || error) {
+            std::filesystem::remove(temporary, error);
+            fprintf(stderr, "ggml_backend_sched: could not save resident profile %s\n", profile_save.c_str());
+        } else fprintf(stderr, "ggml_backend_sched: resident profile saved to %s\n", profile_save.c_str());
+    }
     size_t slot_count() const {
         size_t count = 0;
         for (const auto & g : groups) count += g.slots.size();
         return count;
     }
-    bool plan_cache(size_t budget, int top_k, size_t shared_layers = 0) {
+    bool plan_cache(size_t budget, int top_k, int n_expert, size_t shared_layers = 0) {
         std::vector<size_t> layer_counts(groups.size(), 0), expert_bytes(groups.size(), 0);
         for (const auto & t : tasks) if (t) ++layer_counts[t->group];
         long double weight = 0;
@@ -1318,7 +1487,44 @@ struct ggml_backend_sched_moe_ffn {
             }
             weight += static_cast<long double>(expert_bytes[i]) * layer_counts[i];
         }
-        if (top_k <= 0 || !weight) { return false; }
+        if (top_k <= 0 || n_expert < top_k || !weight) { return false; }
+        profile_selected.clear();
+        if (!profile_prior.empty()) {
+            std::vector<profile_candidate> candidates;
+            for (const auto & t : tasks) if (t && expert_bytes[t->group]) {
+                for (int expert = 0; expert < n_expert; ++expert) {
+                    const long double uses = profile_score(t->layer, expert);
+                    candidates.push_back({t->layer, expert, t->group, expert_bytes[t->group],
+                            uses / expert_bytes[t->group]});
+                }
+            }
+            std::stable_sort(candidates.begin(), candidates.end(), [](const profile_candidate & a, const profile_candidate & b) {
+                if (a.value != b.value) return a.value > b.value;
+                return a.expert == b.expert ? a.layer < b.layer : a.expert < b.expert;
+            });
+            std::vector<size_t> counts(groups.size(), 0);
+            size_t remaining = budget;
+            for (const auto & candidate : candidates) {
+                if (candidate.bytes > remaining || counts[candidate.group] == size_t(INT_MAX)) continue;
+                profile_selected.push_back(candidate);
+                ++counts[candidate.group];
+                remaining -= candidate.bytes;
+            }
+            size_t offset = 0;
+            for (size_t i = 0; i < groups.size(); ++i) {
+                groups[i].slots.resize(counts[i]);
+                for (int b = 0; b < 3; ++b) {
+                    groups[i].offsets[b] = offset;
+                    offset += counts[i] * groups[i].strides[b];
+                }
+            }
+            allocation_bytes = offset;
+            std::sort(profile_selected.begin(), profile_selected.end(), [](const profile_candidate & a, const profile_candidate & b) {
+                if (a.group != b.group) return a.group < b.group;
+                return a.layer == b.layer ? a.expert < b.expert : a.layer < b.layer;
+            });
+            return allocation_bytes != 0;
+        }
         size_t offset = 0;
         for (size_t i = 0; i < groups.size(); ++i) {
             auto & g = groups[i];
@@ -1326,7 +1532,12 @@ struct ggml_backend_sched_moe_ffn {
             // Allocate the same resident fraction to each layout, then round down
             // to whole experts. All groups together remain within the shared cap.
             const size_t share = size_t(static_cast<long double>(budget) * expert_bytes[i] * layer_counts[i] / weight);
-            const size_t target = (shared_layers ? shared_layers : layer_counts[i]) * size_t(top_k) * 2;
+            // The memory budget determines residency, up to all actual experts.
+            // Two routed working sets can be much smaller than the useful hot
+            // set; limiting capacity to them leaves otherwise usable VRAM idle.
+            const size_t layers = shared_layers ? shared_layers : layer_counts[i];
+            const size_t target = layers > size_t(INT_MAX) / size_t(n_expert)
+                    ? size_t(INT_MAX) : layers * size_t(n_expert);
             const size_t slots = std::min({share / expert_bytes[i], (budget - offset) / expert_bytes[i], target, size_t(INT_MAX)});
             if (slots < size_t(top_k)) { return false; }
             g.slots.resize(slots);
@@ -1336,6 +1547,7 @@ struct ggml_backend_sched_moe_ffn {
         return true;
     }
     void clear_cache() {
+        finish_promotion();
         ggml_backend_buffer_free(cache);
         cache = nullptr;
         for (auto & g : groups) { g.slots.clear(); g.slot_index.clear(); }
@@ -1344,9 +1556,17 @@ struct ggml_backend_sched_moe_ffn {
     ggml_backend_buffer_t cache = nullptr;
     ggml_backend_buffer_t activation = nullptr, intermediate = nullptr, output = nullptr;
     ggml_backend_buffer_t ids = nullptr, device_ids = nullptr, device_cpu = nullptr;
-    ggml_backend_event_t completion = nullptr;
+    ggml_backend_event_t completion = nullptr, router_event = nullptr;
     bool pending = false, disabled = false;
+    uint32_t options = 0;
+    std::unique_ptr<ggml_moe_cpu_workers> cpu_workers;
+    bool adaptive_policy = false; // measured baseline; alternatives are opt-in
+    bool background_policy = false;
     uint64_t clock = 0, layers = 0, hits = 0, fills = 0, evictions = 0;
+    uint64_t batch_layers = 0, layer_tokens = 0;
+    uint64_t overlap_nodes = 0, early_overlap_nodes = 0, gpu_dispatches = 0, router_waits = 0;
+    uint64_t cpu_worker_jobs = 0, cuda_graph_calls = 0;
+    uint64_t promotions = 0;
     uint64_t cpu_refs = 0, gpu_refs = 0, host_bytes = 0, result_bytes = 0;
     size_t budget_bytes = 0, reserve_bytes = 0;
     std::vector<int32_t> gpu_ids, cpu_ids;
@@ -1358,29 +1578,184 @@ struct ggml_backend_sched_moe_ffn {
     bool stop = false, busy = false;
     ggml_status status = GGML_STATUS_SUCCESS;
 
-    void wait_io() {
-        if (pending) { ggml_backend_event_synchronize(completion); pending = false; }
+    // The CUDA context has one submitting thread at a time. Dispatch is joined
+    // before the caller merges CPU rows or advances to the next scheduler split.
+    std::mutex gpu_mutex;
+    std::condition_variable gpu_wake, gpu_done;
+    std::thread gpu_worker;
+    std::function<ggml_status()> gpu_job;
+    bool gpu_busy = false, gpu_stop = false;
+    ggml_status gpu_status = GGML_STATUS_SUCCESS;
+
+    ggml_status submit_gpu(std::function<ggml_status()> fn) {
+        std::lock_guard<std::mutex> lock(gpu_mutex);
+        GGML_ASSERT(!gpu_busy);
+        try {
+            if (!gpu_worker.joinable()) {
+                gpu_worker = std::thread([this] {
+                    std::unique_lock<std::mutex> lock(gpu_mutex);
+                    for (;;) {
+                        gpu_wake.wait(lock, [this] { return gpu_stop || gpu_busy; });
+                        if (gpu_stop) break;
+                        lock.unlock();
+                        ggml_status result = GGML_STATUS_FAILED;
+                        try { result = gpu_job(); }
+                        catch (const std::exception & error) {
+                            fprintf(stderr, "ggml_backend_sched: resident GPU dispatch failed: %s\n", error.what());
+                        }
+                        lock.lock();
+                        gpu_status = result;
+                        gpu_job = {};
+                        gpu_busy = false;
+                        gpu_done.notify_one();
+                    }
+                });
+            }
+            gpu_job = std::move(fn);
+        } catch (const std::exception & error) {
+            fprintf(stderr, "ggml_backend_sched: resident GPU dispatcher unavailable: %s\n", error.what());
+            return GGML_STATUS_ALLOC_FAILED;
+        }
+        gpu_busy = true;
+        ++gpu_dispatches;
+        gpu_wake.notify_one();
+        return GGML_STATUS_SUCCESS;
     }
-    void submit(task & t) {
-        std::lock_guard<std::mutex> lock(mutex);
-        GGML_ASSERT(!busy);
-        job = &t; busy = true;
-        if (!worker.joinable()) {
-            worker = std::thread([this] {
-                std::unique_lock<std::mutex> lock(mutex);
+    ggml_status finish_gpu() {
+        std::unique_lock<std::mutex> lock(gpu_mutex);
+        gpu_done.wait(lock, [this] { return !gpu_busy; });
+        return gpu_status;
+    }
+
+    // One in-flight promotion, with a separate upload stream and bounded host
+    // staging. Only the scheduler thread changes resident mappings. A loading
+    // slot cannot be read or selected as a victim until its DMA has completed.
+    struct promotion {
+        size_t group = 0;
+        int position = -1, layer = -1, expert = -1;
+        const ggml_tensor * banks[3]{};
+        const void * data[3]{};
+        ggml_tensor destinations[3]{};
+        const uint8_t * sources[3]{};
+        size_t bytes[3]{}, offsets[3]{};
+    } promotion_job;
+    ggml_backend_t upload_backend = nullptr;
+    ggml_backend_buffer_t upload_staging = nullptr;
+    std::mutex upload_mutex;
+    std::condition_variable upload_wake, upload_done;
+    std::thread upload_worker;
+    bool upload_busy = false, upload_complete = false, upload_stop = false;
+
+    void poll_promotion() {
+        std::lock_guard<std::mutex> lock(upload_mutex);
+        if (!upload_complete) return;
+        const auto & p = promotion_job;
+        auto & g = groups[p.group];
+        auto & s = g.slots[p.position];
+        bool valid = size_t(p.layer) < tasks.size() && tasks[p.layer];
+        if (valid) for (int b = 0; b < 3; ++b) {
+            const auto * bank = tasks[p.layer]->banks[b];
+            valid = valid && bank == p.banks[b] && (bank ? bank->data : nullptr) == p.data[b];
+        }
+        s = {};
+        if (valid) {
+            s.layer = p.layer; s.expert = p.expert; s.used = clock;
+            for (int b = 0; b < 3; ++b) { s.banks[b] = p.banks[b]; s.data[b] = p.data[b]; }
+            g.slot_index[(uint64_t(p.layer) << 32) | uint32_t(p.expert)] = p.position;
+            ++fills; ++promotions;
+        }
+        for (size_t bytes : p.bytes) host_bytes += bytes;
+        upload_complete = false;
+    }
+    void finish_promotion() {
+        {
+            std::unique_lock<std::mutex> lock(upload_mutex);
+            upload_done.wait(lock, [this] { return !upload_busy; });
+        }
+        poll_promotion();
+    }
+    bool promotion_available() {
+        std::lock_guard<std::mutex> lock(upload_mutex);
+        return upload_backend && !upload_busy && !upload_complete;
+    }
+    void submit_promotion(const promotion & p) {
+        std::lock_guard<std::mutex> lock(upload_mutex);
+        GGML_ASSERT(upload_backend && !upload_busy && !upload_complete);
+        promotion_job = p;
+        upload_busy = true;
+        if (!upload_worker.joinable()) {
+            upload_worker = std::thread([this] {
+                std::unique_lock<std::mutex> lock(upload_mutex);
                 for (;;) {
-                    wake.wait(lock, [this] { return stop || busy; });
-                    if (stop) break;
-                    auto * current = job;
+                    upload_wake.wait(lock, [this] { return upload_stop || upload_busy; });
+                    if (upload_stop) break;
                     lock.unlock();
-                    auto result = ggml_backend_graph_compute(cpu, &current->host_graph);
+                    size_t staging_offset = 0;
+                    auto * staging = static_cast<uint8_t *>(ggml_backend_buffer_get_base(upload_staging));
+                    for (int b = 0; b < 3; ++b) {
+                        if (!promotion_job.bytes[b]) continue;
+                        ggml_moe_prefetch_wait(promotion_job.banks[b]);
+                        std::memcpy(staging + staging_offset, promotion_job.sources[b], promotion_job.bytes[b]);
+                        ggml_backend_tensor_set_async(upload_backend, &promotion_job.destinations[b],
+                                staging + staging_offset, promotion_job.offsets[b], promotion_job.bytes[b]);
+                        staging_offset += promotion_job.bytes[b];
+                    }
+                    ggml_backend_synchronize(upload_backend);
                     lock.lock();
-                    status = result; busy = false;
-                    done.notify_one();
+                    upload_busy = false; upload_complete = true;
+                    upload_done.notify_one();
                 }
             });
         }
+        upload_wake.notify_one();
+    }
+
+    void wait_io() {
+        if (pending) { ggml_backend_event_synchronize(completion); pending = false; }
+    }
+    ggml_status compute_host(task & t) {
+        if (!(options & GGML_MOE_RESIDENT_CPU_WORKERS))
+            return ggml_backend_graph_compute(cpu, &t.host_graph);
+        // Allocate/grow before crossing the C executor seam. A failed team
+        // creation leaves idle workers owned by this scheduler for teardown.
+        try {
+            if (!cpu_workers) cpu_workers.reset(new ggml_moe_cpu_workers);
+            const auto * context = static_cast<const ggml_backend_cpu_context *>(cpu->context);
+            cpu_workers->ensure(std::max(1, context->n_threads));
+        } catch (const std::exception & error) {
+            fprintf(stderr, "ggml_backend_sched: resident CPU team unavailable: %s\n", error.what());
+            return GGML_STATUS_ALLOC_FAILED;
+        }
+        ++cpu_worker_jobs;
+        return ggml_backend_cpu_graph_compute_executor(cpu, &t.host_graph,
+                ggml_moe_cpu_workers::execute, cpu_workers.get());
+    }
+    ggml_status submit(task & t) {
+        std::lock_guard<std::mutex> lock(mutex);
+        GGML_ASSERT(!busy);
+        try {
+            if (!worker.joinable()) {
+                worker = std::thread([this] {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    for (;;) {
+                        wake.wait(lock, [this] { return stop || busy; });
+                        if (stop) break;
+                        auto * current = job;
+                        lock.unlock();
+                        auto result = compute_host(*current);
+                        lock.lock();
+                        status = result; busy = false;
+                        done.notify_one();
+                    }
+                });
+            }
+        } catch (const std::exception & error) {
+            fprintf(stderr, "ggml_backend_sched: resident CPU coordinator unavailable: %s\n", error.what());
+            return GGML_STATUS_ALLOC_FAILED;
+        }
+        job = &t; busy = true;
         wake.notify_one();
+        return GGML_STATUS_SUCCESS;
     }
     ggml_status finish() {
         std::unique_lock<std::mutex> lock(mutex);
@@ -1388,12 +1763,23 @@ struct ggml_backend_sched_moe_ffn {
         return status;
     }
     ~ggml_backend_sched_moe_ffn() {
+        finish_gpu();
+        { std::lock_guard<std::mutex> lock(gpu_mutex); gpu_stop = true; }
+        gpu_wake.notify_one();
+        if (gpu_worker.joinable()) gpu_worker.join();
+        finish_promotion();
+        { std::lock_guard<std::mutex> lock(upload_mutex); upload_stop = true; }
+        upload_wake.notify_one();
+        if (upload_worker.joinable()) upload_worker.join();
+        ggml_backend_free(upload_backend);
+        ggml_backend_buffer_free(upload_staging);
         finish();
         { std::lock_guard<std::mutex> lock(mutex); stop = true; }
         wake.notify_one();
         if (worker.joinable()) worker.join();
         wait_io();
         ggml_backend_event_free(completion);
+        ggml_backend_event_free(router_event);
         for (auto buffer : {cache, activation, intermediate, output, ids, device_ids, device_cpu})
             ggml_backend_buffer_free(buffer);
     }
@@ -1402,7 +1788,7 @@ struct ggml_backend_sched_moe_ffn {
 static void ggml_backend_sched_moe_ffn_scan(ggml_backend_sched_t sched, const ggml_cgraph * graph);
 static bool ggml_backend_sched_moe_ffn_node(ggml_backend_sched_t sched, const ggml_tensor * node);
 static ggml_status ggml_backend_sched_moe_ffn_compute(ggml_backend_sched_t sched,
-        ggml_backend_sched_moe_ffn::task & task, ggml_backend_t gpu);
+        ggml_backend_sched_moe_ffn::task & task, ggml_backend_t gpu, ggml_cgraph * overlap);
 
 struct ggml_backend_sched_moe_resident_pool {
     ggml_backend_buffer_type_t buft;
@@ -1519,6 +1905,10 @@ struct ggml_backend_sched {
     std::array<bool, GGML_SCHED_MAX_BACKENDS> own_cpy;
 
     bool only_active_experts;
+    uint32_t moe_resident_options = 0;
+    ggml_moe_resident_cache_policy moe_resident_cache_policy = GGML_MOE_RESIDENT_CACHE_ENV;
+    std::vector<uint64_t> moe_resident_profile_prior;
+    std::string moe_resident_profile_save;
     bool moe_resident_zero_fill = false;
     bool moe_resident_grouping = false; // layout-grouped complete cache; shared cache by default
     size_t moe_resident_cap_bytes;
@@ -1611,6 +2001,55 @@ void ggml_backend_sched_set_op_offload(ggml_backend_sched_t sched, enum ggml_op 
 void ggml_backend_sched_set_only_active_experts(ggml_backend_sched_t sched, bool on_or_off) {
     if (!sched) return;
     sched->only_active_experts = on_or_off;
+}
+
+void ggml_backend_sched_set_moe_resident_options(ggml_backend_sched_t sched,
+        uint32_t options, ggml_moe_resident_cache_policy policy) {
+    GGML_ASSERT(sched && !sched->is_alloc && !sched->moe_ffn);
+    sched->moe_resident_options = options;
+    sched->moe_resident_cache_policy = policy;
+}
+
+bool ggml_backend_sched_set_moe_resident_profile(ggml_backend_sched_t sched,
+        const char * input_path, const char * save_path) {
+    GGML_ASSERT(sched && !sched->is_alloc && !sched->moe_ffn);
+    sched->moe_resident_profile_prior.clear();
+    sched->moe_resident_profile_save = save_path ? save_path : "";
+    if (!input_path || !*input_path) return true;
+    const int layers = sched->moe_resident_layers, experts = sched->moe_resident_n_expert;
+    std::ifstream input(input_path);
+    if (!input || layers <= 0 || experts <= 0 || size_t(layers) > SIZE_MAX / size_t(experts)) {
+        fprintf(stderr, "ggml_backend_sched: cannot read resident profile %s for this model\n", input_path);
+        return false;
+    }
+    std::vector<uint64_t> prior(size_t(layers) * size_t(experts), 0);
+    std::string line;
+    size_t row = 0, entries = 0;
+    while (std::getline(input, line)) {
+        ++row;
+        const auto comment = line.find('#');
+        if (comment != std::string::npos) line.resize(comment);
+        std::istringstream fields(line);
+        fields >> std::ws;
+        if (fields.eof()) continue;
+        int layer, expert;
+        long long count;
+        std::string extra;
+        if (!(fields >> layer >> expert >> count) || (fields >> extra) ||
+                layer < 0 || layer >= layers || expert < 0 || expert >= experts || count < 0) {
+            fprintf(stderr, "ggml_backend_sched: invalid resident profile %s at line %zu\n", input_path, row);
+            return false;
+        }
+        prior[size_t(layer) * size_t(experts) + size_t(expert)] = uint64_t(count);
+        if (count) ++entries;
+    }
+    if (input.bad() || !entries) {
+        fprintf(stderr, "ggml_backend_sched: unreadable or empty resident profile %s\n", input_path);
+        return false;
+    }
+    sched->moe_resident_profile_prior = std::move(prior);
+    fprintf(stderr, "ggml_backend_sched: resident profile loaded: %zu positive rows from %s\n", entries, input_path);
+    return true;
 }
 
 void ggml_backend_sched_set_moe_resident_zero_fill(ggml_backend_sched_t sched, bool enabled) {
@@ -2265,6 +2704,7 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
         split->i_start = 0;
         split->n_inputs = 0;
         int cur_backend_id = split->backend_id;
+        bool previous_ffn = false;
         for (; i < graph->n_nodes; i++) {
             struct ggml_tensor * node = graph->nodes[i];
 
@@ -2278,8 +2718,11 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
 
             // check if we should start a new split based on the sources of the current node
             bool need_new_split = false;
-            const bool ffn_boundary = ggml_backend_sched_moe_ffn_node(sched, node) ||
-                    (i > 0 && ggml_backend_sched_moe_ffn_node(sched, graph->nodes[i - 1]));
+            const bool current_ffn = ggml_backend_sched_moe_ffn_node(sched, node);
+            const bool ffn_boundary = current_ffn || previous_ffn;
+            // Views do not execute, but remain in split graph spans. Preserve
+            // the boundary across them so later compute cannot join DOWN.
+            previous_ffn = current_ffn;
             if (node->op == GGML_OP_REDUCE) {
                 sched->has_reduce = true;
             }
@@ -4268,6 +4711,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             info.n_tokens = 0;
             for (int n = 0; n < splits[i].graph.n_nodes; ++n) {
                 ggml_tensor * node = splits[i].graph.nodes[n];
+                // Complete-FFN nodes retain host weights but have device IDs.
+                // Their own path prefetches misses after copying routing to host.
+                if (ggml_backend_sched_moe_ffn_node(sched, node)) {
+                    continue;
+                }
                 if (node->op != GGML_OP_MUL_MAT_ID && node->op != GGML_OP_MOE_FUSED_UP_GATE) {
                     continue;
                 }
@@ -4302,12 +4750,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     }
     size_t moe_next  = 0; // first moe_infos entry with split >= current split
     size_t moe_enq   = 0; // moe_infos entries already enqueued for lookahead
+    int overlap_done = 0; // prefix already queued while the previous CPU FFN ran
 
     for (int i = 0; i < sched->n_splits; i++) {
 #if IK_PRINT_TIMING
         int64_t tim1 = ggml_time_us();
 #endif
         struct ggml_backend_sched_split * split = &splits[i];
+        ggml_backend_sched_split remainder;
+        if (overlap_done) {
+            const int done = overlap_done;
+            overlap_done = 0;
+            GGML_ASSERT(split->n_inputs == 0 && done <= split->graph.n_nodes);
+            if (done == split->graph.n_nodes) continue;
+            remainder = *split;
+            remainder.graph = ggml_graph_view(&split->graph, done, split->graph.n_nodes);
+            split = &remainder;
+        }
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
 
@@ -4351,11 +4810,31 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         auto ec = GGML_STATUS_SUCCESS;
         if (ggml_backend_sched_moe_ffn_node(sched, split->graph.nodes[0])) {
             auto * task = sched->moe_ffn->graph_tasks.at(split->graph.nodes[0]);
-            GGML_ASSERT(task->up == split->graph.nodes[0] && split->graph.n_nodes == 1 &&
-                    i + 1 < sched->n_splits && splits[i + 1].graph.n_nodes == 1 &&
-                    splits[i + 1].graph.nodes[0] == task->down && splits[i + 1].backend_id == split_backend_id);
+            auto isolated = [](const ggml_backend_sched_split & s, const ggml_tensor * expected) {
+                if (!s.graph.n_nodes || s.graph.nodes[0] != expected) return false;
+                for (int n = 1; n < s.graph.n_nodes; ++n)
+                    if (!ggml_is_view_op(s.graph.nodes[n]->op)) return false;
+                return true;
+            };
+            if (i + 1 >= sched->n_splits || !isolated(*split, task->up) ||
+                    !isolated(splits[i + 1], task->down) || splits[i + 1].backend_id != split_backend_id) {
+                fprintf(stderr, "ggml_backend_sched: invalid complete-FFN split pair layer=%d split=%d nodes=%d\n",
+                        task->layer, i, split->graph.n_nodes);
+                for (int s = i; s < std::min(i + 2, sched->n_splits); ++s)
+                    for (int n = 0; n < splits[s].graph.n_nodes; ++n)
+                        fprintf(stderr, "  split=%d backend=%d node=%s op=%s\n", s, splits[s].backend_id,
+                                splits[s].graph.nodes[n]->name, ggml_op_name(splits[s].graph.nodes[n]->op));
+                return GGML_STATUS_FAILED;
+            }
             ggml_backend_sched_copy_inputs(sched, &splits[i + 1], sched->needs_sync, route);
-            ec = ggml_backend_sched_moe_ffn_compute(sched, *task, split_backend);
+            ggml_cgraph overlap{};
+            if ((sched->moe_resident_options & GGML_MOE_RESIDENT_PIPELINE) &&
+                    i + 2 < sched->n_splits && splits[i + 2].backend_id == split_backend_id) {
+                overlap_done = ggml_backend_sched_moe_ffn_overlap_count(splits[i + 2], task->down);
+                if (overlap_done)
+                    overlap = ggml_graph_view(&splits[i + 2].graph, 0, overlap_done);
+            }
+            ec = ggml_backend_sched_moe_ffn_compute(sched, *task, split_backend, &overlap);
             ++i;
         } else {
             ec = ggml_backend_sched_eval(sched, split_backend, split, &route);
@@ -4452,11 +4931,21 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched->moe_ffn) {
         ggml_backend_sched_synchronize(sched);
         auto & f = *sched->moe_ffn;
-        fprintf(stderr, "ggml_backend_sched: moe-resident complete-ffn slots=%zu cache=%zu MiB budget=%zu MiB reserve=%zu MiB layers=%llu hits=%llu fills=%llu evictions=%llu cpu_refs=%llu gpu_refs=%llu h2d_weights=%llu h2d_results=%llu d2d_weights=0\n",
+        f.finish_promotion();
+        f.save_profile();
+        size_t score_bytes = 0;
+        for (const auto & t : f.tasks) if (t)
+            score_bytes += t->expert_usage.capacity() * sizeof(ggml_backend_sched_moe_ffn::task::usage);
+        fprintf(stderr, "ggml_backend_sched: moe-resident complete-ffn slots=%zu cache=%zu MiB budget=%zu MiB reserve=%zu MiB layers=%llu batch_layers=%llu layer_tokens=%llu hits=%llu fills=%llu evictions=%llu cpu_refs=%llu gpu_refs=%llu h2d_weights=%llu h2d_results=%llu d2d_weights=0 promotions=%llu staging_bytes=%zu score_bytes=%zu overlap_nodes=%llu early_overlap_nodes=%llu gpu_dispatches=%llu router_waits=%llu cpu_worker_jobs=%llu cuda_graph_calls=%llu\n",
                 f.slot_count(), f.allocation_bytes / (1024 * 1024), f.budget_bytes / (1024 * 1024), f.reserve_bytes / (1024 * 1024),
-                (unsigned long long)f.layers, (unsigned long long)f.hits, (unsigned long long)f.fills,
+                (unsigned long long)f.layers, (unsigned long long)f.batch_layers, (unsigned long long)f.layer_tokens,
+                (unsigned long long)f.hits, (unsigned long long)f.fills,
                 (unsigned long long)f.evictions, (unsigned long long)f.cpu_refs, (unsigned long long)f.gpu_refs,
-                (unsigned long long)f.host_bytes, (unsigned long long)f.result_bytes);
+                (unsigned long long)f.host_bytes, (unsigned long long)f.result_bytes,
+                (unsigned long long)f.promotions, f.upload_staging ? ggml_backend_buffer_get_size(f.upload_staging) : 0, score_bytes,
+                (unsigned long long)f.overlap_nodes, (unsigned long long)f.early_overlap_nodes,
+                (unsigned long long)f.gpu_dispatches, (unsigned long long)f.router_waits,
+                (unsigned long long)f.cpu_worker_jobs, (unsigned long long)f.cuda_graph_calls);
         delete sched->moe_ffn;
         sched->moe_ffn = nullptr;
     }
@@ -4751,9 +5240,14 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
 }
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+    if (sched->moe_ffn) {
+        sched->moe_ffn->finish_gpu();
+        sched->moe_ffn->finish();
+    }
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
     }
+    if (sched->moe_ffn) sched->moe_ffn->finish_promotion();
 }
 
 void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {

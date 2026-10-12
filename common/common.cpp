@@ -920,7 +920,13 @@ bool gpt_params_parse_ex(int argc, char ** argv, gpt_params & params) {
     }
 
     if (params.moe_resident_mib > 0 && params.moe_resident != -1) {
-        throw std::invalid_argument("error: --moe-resident-mib requires --moe-resident auto\n");
+        throw std::invalid_argument("error: an MoE resident MiB cap requires auto residency\n");
+    }
+
+    if ((params.moe_resident_mtp || params.moe_resident_options || params.moe_resident_cache_policy != GGML_MOE_RESIDENT_CACHE_ENV ||
+            !params.moe_resident_profile.empty() || !params.moe_resident_profile_save.empty()) &&
+            params.moe_resident > 0) {
+        throw std::invalid_argument("error: MoE resident execution options require auto residency\n");
     }
 
     if (params.prompt_cache_all && (params.interactive || params.interactive_first)) {
@@ -2202,6 +2208,52 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         }
         return true;
     }
+    if (arg == "--moe-resident-profile" || arg == "--moe-resident-profile-save") {
+        CHECK_ARG
+        if (arg == "--moe-resident-profile") params.moe_resident_profile = argv[i];
+        else params.moe_resident_profile_save = argv[i];
+        return true;
+    }
+    if (arg == "--moe-resident-cache-policy") {
+        CHECK_ARG
+        if (strcmp(argv[i], "lru") == 0) params.moe_resident_cache_policy = GGML_MOE_RESIDENT_CACHE_LRU;
+        else if (strcmp(argv[i], "adaptive") == 0) params.moe_resident_cache_policy = GGML_MOE_RESIDENT_CACHE_ADAPTIVE;
+        else if (strcmp(argv[i], "background") == 0) params.moe_resident_cache_policy = GGML_MOE_RESIDENT_CACHE_BACKGROUND;
+        else {
+            fprintf(stderr, "error: --moe-resident-cache-policy must be lru, adaptive, or background\n");
+            invalid_param = true;
+        }
+        return true;
+    }
+    if (arg == "--moe-resident-mtp") {
+        CHECK_ARG
+        if (strcmp(argv[i], "on") == 0) params.moe_resident_mtp = true;
+        else if (strcmp(argv[i], "off") == 0) params.moe_resident_mtp = false;
+        else {
+            fprintf(stderr, "error: --moe-resident-mtp must be on or off\n");
+            invalid_param = true;
+        }
+        return true;
+    }
+    const std::pair<const char *, uint32_t> resident_switches[] = {
+        {"--moe-resident-cpu-workers",  GGML_MOE_RESIDENT_CPU_WORKERS},
+        {"--moe-resident-events",       GGML_MOE_RESIDENT_EVENTS},
+        {"--moe-resident-gpu-dispatch", GGML_MOE_RESIDENT_GPU_DISPATCH},
+        {"--moe-resident-cuda-graphs",  GGML_MOE_RESIDENT_CUDA_GRAPHS},
+        {"--moe-resident-pipeline",     GGML_MOE_RESIDENT_PIPELINE},
+        {"--moe-resident-verification", GGML_MOE_RESIDENT_VERIFICATION},
+    };
+    for (const auto & option : resident_switches) {
+        if (arg != option.first) continue;
+        CHECK_ARG
+        if (strcmp(argv[i], "on") == 0) params.moe_resident_options |= option.second;
+        else if (strcmp(argv[i], "off") == 0) params.moe_resident_options &= ~option.second;
+        else {
+            fprintf(stderr, "error: %s must be on or off\n", option.first);
+            invalid_param = true;
+        }
+        return true;
+    }
     if (arg == "--moe-resident-grouping") {
         CHECK_ARG
         if (strcmp(argv[i], "off") == 0) params.moe_resident_grouping = false;
@@ -2222,35 +2274,36 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         }
         return true;
     }
-    if (arg == "--moe-resident-mib") {
-        CHECK_ARG
-        if (strcmp(argv[i], "auto") == 0) {
-            params.moe_resident_mib = 0;
-            return true;
+    if (arg == "--moe-resident" || arg == "--moe-resident-mib") {
+        // Keep the old cap flag as an explicit-value compatibility alias.
+        // Internally, -1 still selects hybrid auto mode; positive CLI values
+        // now set its MiB cap rather than selecting the legacy fixed-slot path.
+        const bool legacy_cap = arg == "--moe-resident-mib";
+        const char * value = "auto";
+        if (legacy_cap) {
+            CHECK_ARG
+            value = argv[i];
+        } else if (i + 1 < argc && (argv[i + 1][0] != '-' ||
+                (argv[i + 1][1] >= '0' && argv[i + 1][1] <= '9'))) {
+            value = argv[++i];
         }
-        try {
-            size_t end = 0;
-            params.moe_resident_mib = std::stoi(argv[i], &end);
-            invalid_param = params.moe_resident_mib < 0 || argv[i][end] != '\0';
-        } catch (const std::exception &) {
-            invalid_param = true;
-        }
-        if (invalid_param) {
-            fprintf(stderr, "error: --moe-resident-mib must be auto or a positive integer within the supported range\n");
-        }
-        return true;
-    }
-    if (arg == "--moe-resident") {
-        CHECK_ARG
-        if (strcmp(argv[i], "auto") == 0) {
-            params.moe_resident = -1;
-        } else {
-            params.moe_resident = std::stoi(argv[i]);
-            if (params.moe_resident < 0) {
-                fprintf(stderr, "error: --moe-resident must be >= 0 or auto\n");
+        const bool automatic = strcmp(value, "auto") == 0;
+        int cap_mib = 0;
+        if (!automatic) {
+            try {
+                const std::string cap(value);
+                invalid_param = cap.empty() || cap.find_first_not_of("0123456789") != std::string::npos;
+                if (!invalid_param) cap_mib = std::stoi(cap);
+            } catch (const std::exception &) {
                 invalid_param = true;
             }
         }
+        if (invalid_param) {
+            fprintf(stderr, "error: %s must be auto or a non-negative integer MiB cap within the supported range\n", arg.c_str());
+            return true;
+        }
+        params.moe_resident = automatic || legacy_cap || cap_mib > 0 ? -1 : 0;
+        params.moe_resident_mib = cap_mib;
         return true;
     }
     if (arg == "-co" || arg == "--color") {
@@ -3381,9 +3434,18 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-dsatk, --dsa-top-k",           "DSA top-k override; <0 uses the model's configured indexer_top_k (default: %d)", params.dsa_top_k });
     options.push_back({ "*",           "-amb,  --attention-max-batch",  "max batch size for attention computations (default: %d)", params.attn_max_batch});
     options.push_back({ "*",           "-no-fmoe, --no-fused-moe",      "disable fused MoE (default: %s)", params.fused_moe_up_gate ? "enabled" : "disabled" });
-    options.push_back({ "*",           "       --moe-resident N|auto",   "cache experts on CUDA (N slots per bank pool; auto shares complete experts across layers and splits fused single-GPU decode between CPU/CUDA; default: %d, 0 = disabled)", params.moe_resident });
-    options.push_back({ "*",           "       --moe-resident-mib N|auto", "cap auto expert cache per CUDA backend in MiB (N requires --moe-resident auto; auto = automatic budget; default: %s)", params.moe_resident_mib == 0 ? "auto" : std::to_string(params.moe_resident_mib).c_str() });
-    options.push_back({ "*",           "       --moe-resident-profiler old|new", "auto residency fill policy (old: positive fills only; new: includes zero fills; default: %s)", params.moe_resident_zero_fill ? "new" : "old" });
+    options.push_back({ "*",           "       --moe-resident [N|auto]", "cache experts on CUDA and split eligible fused single-GPU decode between CPU/CUDA (N: cache cap per CUDA backend in MiB; auto or no value: automatic budget; 0: disabled; default: disabled)" });
+    options.push_back({ "*",           "       --moe-resident-cache-policy lru|adaptive|background", "resident replacement policy; explicit value overrides GGML_MOE_RESIDENT_POLICY (default: environment or lru)" });
+    options.push_back({ "*",           "       --moe-resident-profile FNAME", "preload resident experts by use per byte from Strata-compatible layer/expert/count rows (input is read-only)" });
+    options.push_back({ "*",           "       --moe-resident-profile-save FNAME", "save prior plus observed resident-decode expert counts on clean shutdown" });
+    options.push_back({ "*",           "       --moe-resident-cpu-workers on|off", "reuse native CPU expert worker threads instead of entering OpenMP teams (default: off)" });
+    options.push_back({ "*",           "       --moe-resident-events on|off", "wait for the router-copy event instead of synchronizing the CUDA backend (default: off)" });
+    options.push_back({ "*",           "       --moe-resident-gpu-dispatch on|off", "submit resident GPU work from a persistent dispatcher while the caller computes CPU experts (default: off)" });
+    options.push_back({ "*",           "       --moe-resident-cuda-graphs on|off", "allow resident expert CUDA graph replay for verification windows up to 16 tokens (default: off; off retains existing graph policy)" });
+    options.push_back({ "*",           "       --moe-resident-pipeline on|off", "overlap an independent shared-expert GPU branch with routed CPU experts (default: off)" });
+    options.push_back({ "*",           "       --moe-resident-verification on|off", "extend complete-FFN residency to 2-16-token verification windows (default: off)" });
+    options.push_back({ "*",           "       --moe-resident-mtp on|off", "use MTP selected-logit, warmup and memory shortcuts (default: off; requires residency)" });
+    options.push_back({ "*",           "       --moe-resident-profiler old|new", "auto residency GPU miss policy (old: at least one GPU miss; new: allows all misses on CPU; default: %s)", params.moe_resident_zero_fill ? "new" : "old" });
     options.push_back({ "*",           "       --moe-resident-grouping off|layout", "auto residency cache layout (off: shared slots; layout: separate slots per bank layout; default: %s)", params.moe_resident_grouping ? "layout" : "off" });
     options.push_back({ "*",           "-ger,  --grouped-expert-routing", "enable grouped expert routing (default: %s)", params.grouped_expert_routing ? "enabled" : "disabled" });
     options.push_back({ "*",           "-no-fug, --no-fused-up-gate",   "disable fused up-gate (default: %s)", params.fused_up_gate ? "enabled" : "disabled" });
@@ -4574,6 +4636,8 @@ struct llama_model_params common_model_params_to_llama(const gpt_params & params
     mparams.main_gpu        = params.main_gpu;
     mparams.max_gpu         = params.max_gpu;
     mparams.ncmoe           = params.ncmoe;
+    mparams.moe_resident    = params.moe_resident != 0;
+    mparams.moe_resident_mtp = params.moe_resident < 0 && params.moe_resident_mtp;
     mparams.fit             = params.fit;
     mparams.fit_margin      = params.fit_margin;
     mparams.worst_graph_tokens = params.worst_graph_tokens;
@@ -4706,6 +4770,10 @@ struct llama_context_params common_context_params_to_llama(const gpt_params & pa
     cparams.moe_resident_mib  = params.moe_resident_mib;
     cparams.moe_resident_zero_fill = params.moe_resident_zero_fill;
     cparams.moe_resident_grouping = params.moe_resident_grouping;
+    cparams.moe_resident_options = params.moe_resident_options;
+    cparams.moe_resident_cache_policy = params.moe_resident_cache_policy;
+    cparams.moe_resident_profile = params.moe_resident_profile.empty() ? nullptr : params.moe_resident_profile.c_str();
+    cparams.moe_resident_profile_save = params.moe_resident_profile_save.empty() ? nullptr : params.moe_resident_profile_save.c_str();
     cparams.only_active_experts = params.only_active_exps;
     cparams.prefetch_experts  = params.prefetch_experts;
     cparams.prefetch_experts_threads = params.prefetch_experts_threads;
@@ -5753,8 +5821,13 @@ void yaml_dump_non_result_info(FILE * stream, const gpt_params & params, const l
     fprintf(stream, "reduce_type: %s # default f16\n", params.reduce_type.c_str());
     fprintf(stream, "scheduler_async: %s # default: false\n", params.scheduler_async ? "true" : "false");
     fprintf(stream, "ser: %d,%g # default: -1,0\n", params.min_experts, params.thresh_experts);
-    fprintf(stream, "moe_resident: %d # default: 0 (FT slice B LRU slots)\n", params.moe_resident);
+    fprintf(stream, "moe_resident: %d # default: 0 (disabled; -1 = auto hybrid residency)\n", params.moe_resident);
     fprintf(stream, "moe_resident_mib: %d # default: 0 (automatic budget)\n", params.moe_resident_mib);
+    fprintf(stream, "moe_resident_options: %u # default: 0 (experiments off)\n", params.moe_resident_options);
+    fprintf(stream, "moe_resident_mtp: %s # default: off\n", params.moe_resident_mtp ? "on" : "off");
+    fprintf(stream, "moe_resident_cache_policy: %d # 0=environment, 1=lru, 2=adaptive, 3=background\n", int(params.moe_resident_cache_policy));
+    yaml_dump_string_multiline(stream, "moe_resident_profile", params.moe_resident_profile.c_str());
+    yaml_dump_string_multiline(stream, "moe_resident_profile_save", params.moe_resident_profile_save.c_str());
     fprintf(stream, "moe_resident_grouping: %s # default: off\n", params.moe_resident_grouping ? "layout" : "off");
     fprintf(stream, "moe_resident_profiler: %s # default: old\n", params.moe_resident_zero_fill ? "new" : "old");
     fprintf(stream, "temp: %f # default: 0.8\n", sparams.temp);

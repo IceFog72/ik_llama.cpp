@@ -57,6 +57,10 @@ struct llama_cparams {
     int  moe_resident_mib;     // auto cache cap per CUDA backend in MiB (0 = existing automatic budget)
     bool moe_resident_zero_fill; // new profiler includes zero fills; false selects the old profiler
     bool moe_resident_grouping; // layout-grouped complete cache (default: false)
+    uint32_t moe_resident_options;
+    ggml_moe_resident_cache_policy moe_resident_cache_policy;
+    std::string moe_resident_profile;
+    std::string moe_resident_profile_save;
     bool mtp;
     int  worst_graph_tokens;
     int  dflash_query_capacity = 0; // internal DFlash query capacity override

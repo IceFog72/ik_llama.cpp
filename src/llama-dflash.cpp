@@ -536,6 +536,10 @@ bool llama_prepare_dflash_graph_inputs(
                     lctx.model.hparams.n_layer, lctx.model.hparams.n_expert, lctx.model.hparams.n_expert_used);
             ggml_backend_sched_set_moe_resident_zero_fill(lctx.dflash.kv.cache_sched, lctx.cparams.moe_resident_zero_fill);
             ggml_backend_sched_set_moe_resident_grouping(lctx.dflash.kv.cache_sched, lctx.cparams.moe_resident_grouping);
+            ggml_backend_sched_set_moe_resident_options(lctx.dflash.kv.cache_sched,
+                    lctx.cparams.moe_resident_options, lctx.cparams.moe_resident_cache_policy);
+            if (!ggml_backend_sched_set_moe_resident_profile(lctx.dflash.kv.cache_sched,
+                    lctx.cparams.moe_resident_profile.c_str(), nullptr)) return false;
             ggml_backend_sched_set_moe_resident_budget(lctx.dflash.kv.cache_sched, size_t(lctx.cparams.moe_resident_mib) * 1024 * 1024);
             ggml_backend_sched_set_moe_resident(lctx.dflash.kv.cache_sched, lctx.cparams.moe_resident);
         }

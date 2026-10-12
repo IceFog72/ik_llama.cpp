@@ -216,6 +216,27 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_set_only_active_experts(ggml_backend_sched_t sched, bool on_or_off);
     // Set before enabling residency; 0 preserves automatic sizing. Applies only to auto mode.
     GGML_API void                 ggml_backend_sched_set_moe_resident_budget(ggml_backend_sched_t sched, size_t bytes);
+    // Opt-in complete-FFN experiments. No effect without auto MoE residency.
+    enum ggml_moe_resident_option {
+        GGML_MOE_RESIDENT_CPU_WORKERS  = 1u << 0,
+        GGML_MOE_RESIDENT_EVENTS       = 1u << 1,
+        GGML_MOE_RESIDENT_GPU_DISPATCH = 1u << 2,
+        GGML_MOE_RESIDENT_CUDA_GRAPHS  = 1u << 3,
+        GGML_MOE_RESIDENT_PIPELINE     = 1u << 4,
+        GGML_MOE_RESIDENT_VERIFICATION = 1u << 5, // extend complete-FFN residency beyond single-token decode
+    };
+    enum ggml_moe_resident_cache_policy {
+        GGML_MOE_RESIDENT_CACHE_ENV        = 0, // preserve legacy environment selection
+        GGML_MOE_RESIDENT_CACHE_LRU        = 1,
+        GGML_MOE_RESIDENT_CACHE_ADAPTIVE   = 2,
+        GGML_MOE_RESIDENT_CACHE_BACKGROUND = 3,
+    };
+    GGML_API void ggml_backend_sched_set_moe_resident_options(ggml_backend_sched_t sched,
+            uint32_t options, enum ggml_moe_resident_cache_policy policy);
+    // Call after model_info and before graph allocation. Input is read-only;
+    // save_path is optional and distinct from the input unless explicitly chosen.
+    GGML_API bool ggml_backend_sched_set_moe_resident_profile(ggml_backend_sched_t sched,
+            const char * input_path, const char * save_path);
     // Select before enabling residency; false uses the old positive-fill policy (default), true includes zero fills.
     GGML_API void                 ggml_backend_sched_set_moe_resident_zero_fill(ggml_backend_sched_t sched, bool enabled);
     GGML_API void                 ggml_backend_sched_set_moe_resident_grouping(ggml_backend_sched_t sched, bool enabled);

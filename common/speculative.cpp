@@ -2134,6 +2134,11 @@ bool common_speculative_load_draft_model(
 
     params.model_dft = loaded_model;
     params.cparams_dft = common_context_params_to_llama(params_dft);
+    if (params_base.moe_resident != 0) {
+        params.cuda_params_dft = std::make_shared<const std::string>(params_dft.cuda_params);
+        params.cparams_dft.cuda_params = params.cuda_params_dft->empty()
+            ? nullptr : (void *) params.cuda_params_dft->c_str();
+    }
     // draft affinity; inherits the target one when not requested
     const std::vector<int32_t> & cpu_affinity_dft = params.cpu_affinity_configured
         ? params.cpu_affinity
@@ -2182,6 +2187,33 @@ bool common_speculative_prepare_mtp_runtime(
         params_mtp.pooling_type = LLAMA_POOLING_TYPE_NONE;
         common_speculative_apply_draft_threads(params, params_mtp);
         params.cparams_dft = common_context_params_to_llama(params_mtp);
+        if (params_base.moe_resident != 0) {
+            params.cuda_params_dft = std::make_shared<const std::string>(params_mtp.cuda_params);
+            params.cparams_dft.cuda_params = params.cuda_params_dft->empty()
+                ? nullptr : (void *) params.cuda_params_dft->c_str();
+        }
+        // The predictor generates one token per call. Accepted-token and
+        // prompt warmup batches can be microbatched by llama_decode; they do
+        // not require the target's large prefill compute reservation. Inheriting
+        // e.g. 1536 here reserves over a GiB for unused predictor logits.
+        if (params_base.moe_resident < 0 && params_base.moe_resident_mtp &&
+                (params.cparams_dft.n_ubatch == 0 || params.cparams_dft.n_ubatch > 32)) {
+            params.cparams_dft.n_ubatch = 32;
+        }
+        // The embedded predictor shares model weights, but has its own
+        // scheduler. A second cache could consume the target's CUDA headroom,
+        // including when the target chooses its budget automatically. Keep the predictor's
+        // expert work on its ordinary placement; reserve the cache for target
+        // verification batches until the schedulers can share one cache owner.
+        if (params.cparams_dft.moe_resident < 0) {
+            params.cparams_dft.moe_resident = 0;
+            params.cparams_dft.moe_resident_mib = 0;
+            params.cparams_dft.moe_resident_options = 0;
+            params.cparams_dft.moe_resident_cache_policy = GGML_MOE_RESIDENT_CACHE_ENV;
+            params.cparams_dft.moe_resident_profile = nullptr;
+            params.cparams_dft.moe_resident_profile_save = nullptr;
+            LOG_INF("%s: embedded MTP uses ordinary expert placement; target owns expert residency\n", __func__);
+        }
         // same draft affinity as the external draft path
         const std::vector<int32_t> & cpu_affinity_dft = params.cpu_affinity_configured
             ? params.cpu_affinity

@@ -3005,6 +3005,7 @@ struct ggml_compute_state_shared {
 
     int n_threads;
     int n_batch;
+    bool external_executor;
 
     // synchronization primitives
     atomic_int n_barrier;
@@ -4899,7 +4900,7 @@ static void ggml_barrier(struct ggml_compute_state_shared * shared) {
     if (shared->n_threads == 1) {
         return;
     }
-    if (shared && shared->n_batch > 32) {
+    if (shared && (shared->external_executor || shared->n_batch > 32)) {
         ggml_barrier_impl(shared);
         return;
     }
@@ -29560,7 +29561,19 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     return 0;
 }
 
-enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
+static void ggml_graph_compute_external_worker(void * data, int ith) {
+    struct ggml_compute_state worker = {
+        .thrd = 0,
+        .ith = ith,
+        .shared = (struct ggml_compute_state_shared *) data,
+    };
+    ggml_graph_compute_thread(&worker);
+    // A resident worker survives this graph; reset any automatic NUMA binding.
+    clear_numa_thread_affinity();
+}
+
+enum ggml_status ggml_graph_compute_with_executor(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan,
+        ggml_compute_executor_fn executor, void * executor_data) {
     GGML_ASSERT(cplan);
     GGML_ASSERT(cplan->n_threads > 0);
     GGML_ASSERT(cplan->work_size == 0 || cplan->work_data != NULL);
@@ -29580,6 +29593,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.cgraph_plan             =*/ cplan,
         /*.n_threads               =*/ n_threads,
         /*.n_batch                 =*/ cgraph->n_batch,
+        /*.external_executor       =*/ executor != NULL,
         /*.n_barrier               =*/ 0,
         /*.n_barrier_passed        =*/ 0,
         /*.abort_callback          =*/ NULL,
@@ -29588,6 +29602,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.ec                      =*/ GGML_STATUS_SUCCESS,
     };
 
+    if (executor) {
+        executor(executor_data, ggml_graph_compute_external_worker, &state_shared, n_threads);
+    } else {
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
 //#if IK_PRINT_TIMING
@@ -29651,6 +29668,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         }
     }
 #endif
+    }
 
     // don't leave affinity set on the main thread
     clear_numa_thread_affinity();
@@ -29662,6 +29680,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 #endif
 
     return state_shared.ec;
+}
+
+enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
+    return ggml_graph_compute_with_executor(cgraph, cplan, NULL, NULL);
 }
 
 enum ggml_status ggml_graph_compute_with_ctx(struct ggml_context * ctx, struct ggml_cgraph * cgraph, int n_threads) {

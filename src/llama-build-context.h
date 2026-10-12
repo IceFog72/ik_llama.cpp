@@ -554,7 +554,7 @@ llm_expert_gating_func_type   gating_op,
          const llm_build_cb & cb, int il, ggml_cgraph * graph = nullptr, bool add_input = false,
          ggml_tensor * up_gate_exps = nullptr, ggml_tensor * up_gate_exps_b = nullptr,
          ggml_tensor * input_logits = nullptr, ggml_tensor * down_exps_s = nullptr,
-         ggml_tensor * selected_experts = nullptr);
+         ggml_tensor * selected_experts = nullptr, ggml_tensor ** expert_output = nullptr);
 
     static ggml_tensor * llm_build_moe_ffn(ggml_context * ctx, llama_context & lctx,
          ggml_tensor * cur,
