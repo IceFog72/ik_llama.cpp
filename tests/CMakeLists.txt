@@ -202,6 +202,14 @@ if (NOT WIN32)
     # llama_target_and_test(test-double-float.cpp) # SLOW
 endif()
 
+if (GGML_CUDA)
+    add_executable(test-flash-attn-quant test-flash-attn-quant.cpp)
+    target_link_libraries(test-flash-attn-quant PRIVATE ggml)
+    target_include_directories(test-flash-attn-quant PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    add_test(NAME test-flash-attn-quant COMMAND test-flash-attn-quant)
+    set_property(TEST test-flash-attn-quant PROPERTY LABELS main)
+endif()
+
 #llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)
 llama_build_and_test(test-jinja.cpp)
 llama_test(test-jinja NAME test-jinja-py ARGS -py LABEL python)

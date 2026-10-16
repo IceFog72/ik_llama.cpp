@@ -49,6 +49,19 @@ static bool ggml_backend_sched_moe_ffn_scratch(ggml_backend_sched_t sched,
 }
 
 static void ggml_backend_sched_moe_ffn_scan(ggml_backend_sched_t sched, const ggml_cgraph * graph) {
+#ifdef GGML_USE_CUDA
+    // Preserve policy on consecutive new-residency scans. Toggling it off/on
+    // at every token discarded the CUDA graph cache twice per scan.
+    // Teardown and allocation failure also clear it at their owning paths.
+    const bool keep_policy = sched->moe_resident_slots < 0 && sched->moe_resident_zero_fill &&
+            sched->moe_ffn && sched->moe_ffn->new_policy && sched->moe_ffn->cache &&
+            !sched->moe_ffn->disabled;
+    for (int b = 0; !keep_policy && b < sched->n_backends; ++b) {
+        if (ggml_backend_is_cuda(sched->backends[b])) {
+            ggml_backend_cuda_moe_set_resident_policy(sched->backends[b], 0, 0);
+        }
+    }
+#endif
     if (sched->moe_ffn) {
         sched->moe_ffn->finish_upload();
         sched->moe_ffn->wait_io();

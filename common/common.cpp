@@ -2244,6 +2244,10 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         }
         return true;
     }
+    if (arg == "--moe-resident-predict") {
+        params.moe_resident_predict = true;
+        return true;
+    }
     if (arg == "--moe-resident-profiler") {
         CHECK_ARG
         if (strcmp(argv[i], "old") == 0) params.moe_resident_zero_fill = false;
@@ -3421,6 +3425,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "       --moe-resident [N|auto]", "cache experts on CUDA and split eligible fused single-GPU decode between CPU/CUDA (N: cache cap per CUDA backend in MiB; auto or no value: automatic budget; 0: disabled; default: disabled)" });
     options.push_back({ "*",           "       --moe-resident-ubatch N", "cap generation and follow-up workspace at N tokens until full context reset (0: off; requires auto residency; omitted -ub: auto initial prefill in multiples of 512, up to -b)" });
     options.push_back({ "*",           "       --moe-resident-profiler old|new", "auto residency policy (old: positive-fill profiler; new: routing history, GPU lookup, packed CPU results, background admission and stable cache resizing; default: %s)", params.moe_resident_zero_fill ? "new" : "old" });
+    options.push_back({ "*",           "       --moe-resident-predict", "enable token-conditioned expert learning and predictive prefetch (requires auto residency and --moe-resident-profiler new; default: disabled)" });
     options.push_back({ "*",           "       --moe-resident-grouping off|layout", "auto residency cache layout (off: shared slots; layout: separate slots per bank layout; default: %s)", params.moe_resident_grouping ? "layout" : "off" });
     options.push_back({ "*",           "-ger,  --grouped-expert-routing", "enable grouped expert routing (default: %s)", params.grouped_expert_routing ? "enabled" : "disabled" });
     options.push_back({ "*",           "-no-fug, --no-fused-up-gate",   "disable fused up-gate (default: %s)", params.fused_up_gate ? "enabled" : "disabled" });
@@ -4746,6 +4751,7 @@ struct llama_context_params common_context_params_to_llama(const gpt_params & pa
     cparams.moe_resident_ubatch = params.moe_resident_ubatch;
     cparams.moe_resident_ubatch_auto = params.moe_resident_ubatch && !params.n_ubatch_explicit;
     cparams.moe_resident_zero_fill = params.moe_resident_zero_fill;
+    cparams.moe_resident_predict = params.moe_resident_predict;
     cparams.moe_resident_grouping = params.moe_resident_grouping;
     cparams.only_active_experts = params.only_active_exps;
     cparams.prefetch_experts  = params.prefetch_experts;
@@ -5799,6 +5805,7 @@ void yaml_dump_non_result_info(FILE * stream, const gpt_params & params, const l
     fprintf(stream, "moe_resident_ubatch: %u # default: 0 (disabled)\n", params.moe_resident_ubatch);
     fprintf(stream, "moe_resident_grouping: %s # default: off\n", params.moe_resident_grouping ? "layout" : "off");
     fprintf(stream, "moe_resident_profiler: %s # default: old\n", params.moe_resident_zero_fill ? "new" : "old");
+    fprintf(stream, "moe_resident_predict: %s # default: false\n", params.moe_resident_predict ? "true" : "false");
     fprintf(stream, "temp: %f # default: 0.8\n", sparams.temp);
 
     const std::vector<float> tensor_split_vector(params.tensor_split, params.tensor_split + llama_max_devices());

@@ -898,10 +898,14 @@ GGML_CALL static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backe
 }
 
 static enum ggml_status ggml_backend_cpu_graph_compute_executor(ggml_backend_t backend,
-        struct ggml_cgraph * cgraph, ggml_compute_executor_fn executor, void * executor_data) {
+        struct ggml_cgraph * cgraph, ggml_compute_executor_fn executor, void * executor_data,
+        struct ggml_cplan_timing * timing = nullptr, struct ggml_cplan * cached_plan = nullptr,
+        uint64_t cached_key = 0, uint64_t * cached_key_out = nullptr) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
-    struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads);
+    const bool reuse_plan = cached_plan && cached_key_out && *cached_key_out == cached_key &&
+            cached_plan->n_threads == cpu_ctx->n_threads;
+    struct ggml_cplan cplan = reuse_plan ? *cached_plan : ggml_graph_plan(cgraph, cpu_ctx->n_threads);
 
     if (cpu_ctx->work_size < cplan.work_size) {
         free(cpu_ctx->work_data);
@@ -919,6 +923,11 @@ static enum ggml_status ggml_backend_cpu_graph_compute_executor(ggml_backend_t b
     cplan.moe_expert_prefetch = cpu_ctx->moe_expert_prefetch;
     cplan.cpu_affinity        = cpu_ctx->cpu_affinity;
     cplan.n_cpu_affinity      = cpu_ctx->n_cpu_affinity;
+    cplan.timing              = timing;
+    if (cached_plan && cached_key_out) {
+        *cached_plan = cplan;
+        *cached_key_out = cached_key;
+    }
 
     return ggml_graph_compute_with_executor(cgraph, &cplan, executor, executor_data);
 }
@@ -1027,6 +1036,16 @@ void ggml_backend_cpu_set_n_threads(ggml_backend_t backend_cpu, int n_threads) {
 
     struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
     ctx->n_threads = n_threads;
+}
+
+// The resident timing sink is allocated before the private executor plans the
+// graph. Keep its per-worker storage sized to the configured CPU backend
+// instead of assuming a historical worker ceiling; the graph planner may
+// still reduce the actual width for a small operation.
+static int ggml_backend_cpu_thread_count(ggml_backend_t backend_cpu) {
+    if (!ggml_backend_is_cpu(backend_cpu)) return 1;
+    const auto * ctx = (const ggml_backend_cpu_context *) backend_cpu->context;
+    return std::max(1, ctx->n_threads);
 }
 
 void ggml_backend_cpu_set_moe_expert_prefetch(ggml_backend_t backend_cpu, bool enable) {
@@ -1276,7 +1295,20 @@ struct ggml_backend_sched_moe_decode {
 template <typename T>
 static void ggml_moe_wait_hot(const std::atomic<T> & value, T previous) {
     if (value.load(std::memory_order_acquire) != previous) return;
-    const int64_t deadline = ggml_time_us() + 500;
+    // Keep the production default short enough to avoid turning a stalled
+    // router or parked worker into a full CPU reservation.  The private
+    // environment override is deliberately bounded and exists for paired
+    // diagnosis of wake latency; it is not a public tuning flag.
+    static const int64_t spin_us = [] {
+        const char * value = std::getenv("GGML_MOE_RESIDENT_SPIN_US");
+        if (!value || !*value) return int64_t(500);
+        char * end = nullptr;
+        const long parsed = std::strtol(value, &end, 10);
+        if (end == value || *end != '\0') return int64_t(500);
+        return int64_t(std::max<long>(0, std::min<long>(5000, parsed)));
+    }();
+    if (spin_us == 0) return;
+    const int64_t deadline = ggml_time_us() + spin_us;
     do {
         for (int i = 0; i < 32; ++i) {
             if (value.load(std::memory_order_acquire) != previous) return;
@@ -1373,14 +1405,28 @@ struct ggml_backend_sched_moe_ffn {
         ggml_tensor * up = nullptr, * down = nullptr;
         ggml_tensor * join = nullptr;
         bool allow_defer = false;
+        ggml_cgraph * early_shared = nullptr;
+        bool early_shared_queued = false;
         bool upload_fenced = false; // prior readers retired; current hits separately protected
         ggml_tensor * banks[3]{};
         ggml_tensor host_act{}, host_ids{}, host_up{}, host_down{};
         ggml_tensor host_experts{};
+        ggml_tensor host_route_map{};
+        std::vector<uint64_t> route_map_words;
         ggml_tensor device_ids{}, device_banks[3]{}, device_up{}, device_down{};
         ggml_tensor device_cpu{};
         ggml_tensor * host_nodes[2]{}, * device_nodes[2]{};
         ggml_cgraph host_graph{}, device_graph{};
+        bool timing_sample = false;
+        std::vector<uint64_t> timing_phase_us, timing_barrier_us;
+        ggml_cplan_timing timing{};
+        // Graph-plan metadata is stable for a resident task shape. The CPU
+        // backend still owns the reusable work buffer; only the plan itself
+        // is cached here, and it is invalidated when width/thread geometry
+        // changes.
+        ggml_cplan cpu_plan{};
+        uint64_t cpu_plan_key = 0;
+        uint64_t cpu_plan_cached_key = UINT64_MAX;
         std::vector<int32_t> route_gpu;
         std::vector<int32_t> route_experts; // original IDs, independent of the CPU mask
     };
@@ -1424,6 +1470,16 @@ struct ggml_backend_sched_moe_ffn {
         uint64_t used = 0;
         std::vector<layer> layers;
     };
+    // Aggregate, token-independent route history used by cache placement.
+    // Unlike learned_routes this is populated even when token-conditioned
+    // prediction is disabled.  Each layer keeps only a bounded set of exact
+    // single-token routes; width>1 requests continue to use the existing
+    // marginal policy until they have their own calibrated curve.
+    struct completion_route {
+        std::vector<int32_t> experts;
+    };
+    std::vector<std::vector<completion_route>> completion_routes;
+    uint64_t completion_route_samples = 0;
     struct forecast { int token, layer, expert; double probability; };
     std::unordered_map<int32_t, token_routes> learned_routes;
     std::vector<forecast> forecasts;
@@ -1578,15 +1634,23 @@ struct ggml_backend_sched_moe_ffn {
     uint64_t mapping_uploads = 0, empty_gpu_layers = 0, mapped_routes = 0, fallback_routes = 0;
     uint64_t mapping_bytes = 0, upload_batches = 0, batched_experts = 0, upload_setup_us = 0;
     uint64_t router_wait_us = 0, cpu_wait_us = 0, gpu_enqueue_us = 0, mapping_wait_us = 0;
+    uint64_t cpu_queue_wait_us = 0, cpu_join_wait_us = 0, cpu_worker_us = 0;
+    uint64_t cpu_timing_jobs = 0, cpu_timing_samples = 0;
+    // Sampled resident-pipeline phases: input quant, up/gate, intermediate
+    // quant, down, task wait, and callback lifetime.
+    uint64_t cpu_phase_us[6]{}, cpu_barrier_us[6]{};
     uint64_t host_layer_us = 0, cpu_only_layers = 0;
+    uint64_t early_shared_splits = 0;
     uint64_t token_layers = 0, batch2_layers = 0, batch3_layers = 0, batch4_layers = 0;
     void report_new(const char * reason) const {
         if (!new_policy || !layers) return;
         const double refs = double(cpu_refs + gpu_refs);
-        fprintf(stderr, "ggml_backend_sched: moe-resident new stats reason=%s layers=%llu gpu_share=%.1f%% all_hit=%llu empty_gpu=%llu router_wait=%.1f us/layer cpu_wait=%.1f us/layer gpu_enqueue=%.1f us/layer mapping_wait=%.1f us/layer promotions=%llu rejected=%llu map_uploads=%llu mapped_routes=%llu dma_routes=%llu h2d_weights=%llu h2d_results=%llu cache=%zu MiB cpu_team=native cpu_only=%llu admission=%.1f us/layer upload_host=%.1f us/layer ffn_host=%.1f us/layer\n",
+        fprintf(stderr, "ggml_backend_sched: moe-resident new stats reason=%s layers=%llu gpu_share=%.1f%% all_hit=%llu empty_gpu=%llu router_wait=%.1f us/layer cpu_wait=%.1f us/layer cpu_queue=%.1f us/layer cpu_join=%.1f us/layer cpu_worker=%.1f us/layer gpu_enqueue=%.1f us/layer mapping_wait=%.1f us/layer promotions=%llu rejected=%llu map_uploads=%llu mapped_routes=%llu dma_routes=%llu h2d_weights=%llu h2d_results=%llu cache=%zu MiB cpu_team=native cpu_only=%llu admission=%.1f us/layer upload_host=%.1f us/layer ffn_host=%.1f us/layer\n",
                 reason, (unsigned long long)layers, refs ? 100.0 * gpu_refs / refs : 0.0,
                 (unsigned long long)all_hit_layers, (unsigned long long)empty_gpu_layers,
                 double(router_wait_us) / layers, double(cpu_wait_us) / layers,
+                double(cpu_queue_wait_us) / layers, double(cpu_join_wait_us) / layers,
+                double(cpu_worker_us) / layers,
                 double(gpu_enqueue_us) / layers, double(mapping_wait_us) / layers,
                 (unsigned long long)promotions, (unsigned long long)admission_rejected,
                 (unsigned long long)mapping_uploads, (unsigned long long)mapped_routes,
@@ -1595,6 +1659,17 @@ struct ggml_backend_sched_moe_ffn {
                 (unsigned long long)cpu_only_layers, double(admission_us) / layers,
                 double(upload_host_us.load(std::memory_order_relaxed)) / layers,
                 double(host_layer_us) / layers);
+        if (cpu_timing_samples) fprintf(stderr,
+                "ggml_backend_sched: moe-resident new CPU phases samples=%llu input_quant=%.1f us up_gate=%.1f us intermediate_quant=%.1f us down=%.1f us task_wait=%.1f us callback=%.1f us barriers=%.1f us (worker-sum, not wall time)\n",
+                (unsigned long long) cpu_timing_samples,
+                double(cpu_phase_us[0]) / cpu_timing_samples,
+                double(cpu_phase_us[1]) / cpu_timing_samples,
+                double(cpu_phase_us[2]) / cpu_timing_samples,
+                double(cpu_phase_us[3]) / cpu_timing_samples,
+                double(cpu_phase_us[4]) / cpu_timing_samples,
+                double(cpu_phase_us[5]) / cpu_timing_samples,
+                double(cpu_barrier_us[0] + cpu_barrier_us[1] + cpu_barrier_us[2] +
+                        cpu_barrier_us[3] + cpu_barrier_us[4] + cpu_barrier_us[5]) / cpu_timing_samples);
         if (token_layers > layers) fprintf(stderr,
                 "ggml_backend_sched: moe-resident new batches token_layers=%llu batch2_layers=%llu batch3_layers=%llu batch4_layers=%llu ffn_host=%.1f us/token-layer\n",
                 (unsigned long long)token_layers, (unsigned long long)batch2_layers,
@@ -1607,6 +1682,9 @@ struct ggml_backend_sched_moe_ffn {
         if (early_gpu_layers) fprintf(stderr,
                 "ggml_backend_sched: moe-resident new early_gpu layers=%llu empty_routes=%llu\n",
                 (unsigned long long)early_gpu_layers, (unsigned long long)early_gpu_empty_layers);
+        if (early_shared_splits) fprintf(stderr,
+                "ggml_backend_sched: moe-resident new early_shared splits=%llu\n",
+                (unsigned long long)early_shared_splits);
         if (prediction_calls) fprintf(stderr,
                 "ggml_backend_sched: moe-resident new prediction calls=%llu candidates=%llu selected=%llu correct=%llu uploads=%llu used=%llu learned_tokens=%zu\n",
                 (unsigned long long)prediction_calls, (unsigned long long)prediction_candidates,
@@ -1623,6 +1701,9 @@ struct ggml_backend_sched_moe_ffn {
                 (unsigned long long)window_deferred, upload_policy_us,
                 1000 * upload_host_us_per_byte, 1000 * upload_us_per_byte,
                 (unsigned long long)upload_setup_us);
+        if (completion_route_samples) fprintf(stderr,
+                "ggml_backend_sched: moe-resident new completion-routes=%llu layers=%zu window=64 cost_curve=measured-or-fallback\n",
+                (unsigned long long) completion_route_samples, completion_routes.size());
     }
     struct promotion {
         bool pending = false;
@@ -1719,6 +1800,26 @@ struct ggml_backend_sched_moe_ffn {
         }
         return uses * cpu_marginal_cost[layer] / bytes;
     }
+    double completion_cost_us(int layer, int misses, int tokens = 1) const {
+        if (layer < 0 || misses <= 0 || size_t(layer) >= cpu_samples.size()) return 0;
+        const auto & samples = cpu_samples[layer];
+        const size_t stride = samples.size() / 4;
+        const int width = std::max(1, std::min(4, tokens));
+        const double fallback = std::max(0.0, cpu_marginal_cost[layer]) * misses;
+        if (!stride || width > 4 || misses >= int(stride)) return fallback;
+        const size_t base = size_t(width - 1) * stride;
+        // The measured exposed curve can be noisy. Preserve its measured
+        // fixed launch cost while enforcing the physical nondecreasing
+        // relationship C(m+1) >= C(m).
+        double monotonic = 0;
+        for (int m = 1; m <= misses; ++m) {
+            const auto & point = samples[base + size_t(m)];
+            const double estimate = point.count >= 3 ? point.exposed_us :
+                    std::max(0.0, cpu_marginal_cost[layer]) * m;
+            monotonic = std::max(monotonic, estimate);
+        }
+        return monotonic;
+    }
     double upload_cost(size_t bytes) const {
         // Add CPU staging/submission and policy/map overhead to GPU DMA.
         // Their overlap is uncertain, so the admission estimate is additive.
@@ -1740,11 +1841,11 @@ struct ggml_backend_sched_moe_ffn {
                 s.saved_us < s.admission_cost_us;
     }
     bool admission_allows(double candidate, double history, const slot & victim, int experts,
-            size_t bytes, bool prediction) const {
+            size_t bytes, bool prediction, double victim_value = -1.0) const {
         if (victim.layer >= 0 && !prediction && history <
                 2 * session_score(victim.layer, victim.expert, experts) + 2) return false;
-        return candidate > (prediction ? 1.1 : 2.0) *
-                reuse_value(victim.layer, victim.expert, experts, bytes) + 1.25 * upload_cost(bytes) / bytes;
+        if (victim_value < 0) victim_value = reuse_value(victim.layer, victim.expert, experts, bytes);
+        return candidate > (prediction ? 1.1 : 2.0) * victim_value + 1.25 * upload_cost(bytes) / bytes;
     }
     bool admission_allows(int layer, int expert, const slot & victim, int experts,
             size_t bytes, bool prediction) const {
@@ -1854,12 +1955,28 @@ struct ggml_backend_sched_moe_ffn {
             if (!expert_bytes[i]) return false;
             // Allocate the same resident fraction to each layout, then round down
             // to whole experts. All groups together remain within the shared cap.
-            const size_t share = size_t(static_cast<long double>(budget) * expert_bytes[i] * layer_counts[i] / weight);
+            const long double share_value = static_cast<long double>(budget) *
+                    static_cast<long double>(expert_bytes[i]) * static_cast<long double>(layer_counts[i]) / weight;
+            // The normalized share is mathematically <= budget, but clamp
+            // before converting from long double so a rounding overshoot can
+            // never turn into an implementation-defined size_t overflow.
+            const size_t share = share_value >= static_cast<long double>(budget)
+                    ? budget : static_cast<size_t>(share_value);
+            if (layer_counts[i] > SIZE_MAX / size_t(experts_per_layer)) return false;
             const size_t target = layer_counts[i] * size_t(experts_per_layer);
-            const size_t slots = std::min({share / expert_bytes[i], (budget - offset) / expert_bytes[i], target, size_t(INT_MAX)});
+            const size_t remaining = budget >= offset ? budget - offset : 0;
+            const size_t slots = std::min({share / expert_bytes[i], remaining / expert_bytes[i], target, size_t(INT_MAX)});
             if (slots < size_t(top_k)) { return false; }
             counts[i] = slots;
-            for (int b = 0; b < 3; ++b) offset += slots * g.strides[b];
+            size_t group_bytes = 0;
+            for (int b = 0; b < 3; ++b) {
+                if (g.strides[b] && slots > SIZE_MAX / g.strides[b]) return false;
+                const size_t bytes = slots * g.strides[b];
+                if (bytes > SIZE_MAX - group_bytes) return false;
+                group_bytes += bytes;
+            }
+            if (group_bytes > remaining) return false;
+            offset += group_bytes;
         }
         bytes = offset;
         return true;
@@ -1899,6 +2016,8 @@ struct ggml_backend_sched_moe_ffn {
     std::atomic<bool> busy{false};
     ggml_status status = GGML_STATUS_SUCCESS;
     int64_t cpu_finished_us = 0; // published with busy=false under mutex
+    int64_t cpu_submitted_us = 0;
+    int64_t cpu_worker_started_us = 0;
 
     void wait_io() {
         if (pending) { ggml_backend_event_synchronize(completion); pending = false; }
@@ -1907,6 +2026,7 @@ struct ggml_backend_sched_moe_ffn {
         std::lock_guard<std::mutex> lock(mutex);
         GGML_ASSERT(!busy);
         job = &t; busy = true;
+        if (new_policy) cpu_submitted_us = ggml_time_us();
         if (!worker.joinable()) {
             worker = std::thread([this, hot_policy = new_policy] {
                 std::unique_lock<std::mutex> lock(mutex);
@@ -1919,13 +2039,23 @@ struct ggml_backend_sched_moe_ffn {
                     wake.wait(lock, [this] { return stop || busy; });
                     if (stop) break;
                     auto * current = job;
+                    if (hot_policy) {
+                        cpu_worker_started_us = ggml_time_us();
+                        cpu_queue_wait_us += uint64_t(std::max<int64_t>(0, cpu_worker_started_us - cpu_submitted_us));
+                    }
                     lock.unlock();
+                    const int64_t worker_started = hot_policy ? cpu_worker_started_us : 0;
                     auto result = new_policy
                             ? ggml_backend_cpu_graph_compute_executor(cpu, &current->host_graph,
-                                    ggml_moe_cpu_workers::execute, &cpu_workers)
+                                    ggml_moe_cpu_workers::execute, &cpu_workers,
+                                    current->timing_sample ? &current->timing : nullptr,
+                                    &current->cpu_plan, current->cpu_plan_key,
+                                    &current->cpu_plan_cached_key)
                             : ggml_backend_graph_compute(cpu, &current->host_graph);
                     lock.lock();
-                    status = result; cpu_finished_us = ggml_time_us(); busy = false;
+                    status = result; cpu_finished_us = ggml_time_us();
+                    if (hot_policy) cpu_worker_us += uint64_t(std::max<int64_t>(0, cpu_finished_us - worker_started));
+                    busy = false;
                     done.notify_one();
                 }
             });
@@ -1933,8 +2063,10 @@ struct ggml_backend_sched_moe_ffn {
         wake.notify_one();
     }
     ggml_status finish() {
+        const int64_t wait_started = new_policy ? ggml_time_us() : 0;
         std::unique_lock<std::mutex> lock(mutex);
         done.wait(lock, [this] { return !busy; });
+        if (new_policy) cpu_join_wait_us += uint64_t(std::max<int64_t>(0, ggml_time_us() - wait_started));
         return status;
     }
     ~ggml_backend_sched_moe_ffn() {
@@ -1952,7 +2084,10 @@ struct ggml_backend_sched_moe_ffn {
         if (upload_worker.joinable()) upload_worker.join();
         clear_cache();
 #ifdef GGML_USE_CUDA
-        if (profile_backend) ggml_backend_cuda_moe_profile(profile_backend, nullptr, 0, 0);
+        if (profile_backend) {
+            ggml_backend_cuda_moe_set_resident_policy(profile_backend, 0, 0);
+            ggml_backend_cuda_moe_profile(profile_backend, nullptr, 0, 0);
+        }
 #endif
         for (auto event : {router_ready, upload_ready, upload_fence, upload_started}) ggml_backend_event_free(event);
         if (uploader) ggml_backend_free(uploader);
@@ -2084,6 +2219,7 @@ struct ggml_backend_sched {
 
     bool only_active_experts;
     bool moe_resident_zero_fill = false;
+    bool moe_resident_predict = false;
     bool moe_resident_grouping = false; // layout-grouped complete cache; shared cache by default
     bool moe_resident_adaptive = false;
     bool moe_resident_refresh_pending = false;
@@ -2183,6 +2319,13 @@ void ggml_backend_sched_set_moe_resident_zero_fill(ggml_backend_sched_t sched, b
     if (!sched) return;
     GGML_ASSERT(!sched->is_alloc);
     sched->moe_resident_zero_fill = enabled;
+}
+
+void ggml_backend_sched_set_moe_resident_predict(ggml_backend_sched_t sched, bool enabled) {
+    if (!sched) return;
+    // Startup-only setting: no live forecast/upload state can survive a toggle.
+    GGML_ASSERT(!sched->is_alloc && !sched->moe_ffn);
+    sched->moe_resident_predict = enabled;
 }
 
 void ggml_backend_sched_set_moe_resident_grouping(ggml_backend_sched_t sched, bool enabled) {
@@ -4322,6 +4465,7 @@ static ggml_status ggml_backend_sched_moe_decode_compute(ggml_backend_sched_t sc
 #include "ggml-moe-resident-ffn.inc"
 
 void ggml_backend_sched_moe_resident_set_tokens(ggml_backend_sched_t sched, const int32_t * tokens, int n) {
+    if (!sched || !sched->moe_resident_predict) return;
     if (!sched || sched->moe_resident_slots >= 0 || !sched->moe_resident_zero_fill || !sched->moe_ffn) return;
     auto & f = *sched->moe_ffn;
     if (!f.new_policy || f.in_flight.owner) return;
@@ -4351,6 +4495,7 @@ void ggml_backend_sched_moe_resident_set_tokens(ggml_backend_sched_t sched, cons
 }
 
 void ggml_backend_sched_moe_resident_predict(ggml_backend_sched_t sched, const int32_t * tokens, int n) {
+    if (!sched || !sched->moe_resident_predict) return;
     if (!sched || sched->moe_resident_slots >= 0 || !sched->moe_resident_zero_fill || !sched->moe_ffn) return;
     auto & f = *sched->moe_ffn;
     if (!f.new_policy || f.in_flight.owner) return;
@@ -5029,6 +5174,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     i + 1 < sched->n_splits && splits[i + 1].graph.n_nodes == 1 &&
                     splits[i + 1].graph.nodes[0] == task->down && splits[i + 1].backend_id == split_backend_id);
             task->allow_defer = false;
+            task->early_shared = nullptr;
+            task->early_shared_queued = false;
             // The graph builder places the shared GPU branch before this
             // direct consumer. Validate actual split placement before allowing
             // CPU scratch/worker ownership to cross any of those splits.
@@ -5042,14 +5189,32 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 bool safe = next.backend_id == split_backend_id;
                 for (int n = 0; safe && n < next.graph.n_nodes; ++n) {
                     const auto * node = next.graph.nodes[n];
-                    safe = !ggml_backend_sched_moe_ffn_node(sched, node) && node->view_src != task->down;
-                    for (const auto * src : node->src) if (src == task->down) safe = false;
+                    safe = !ggml_backend_sched_moe_ffn_node(sched, node) &&
+                            node->view_src != task->down && node->view_src != task->up;
+                    for (const auto * src : node->src)
+                        if (src == task->down || src == task->up) safe = false;
                 }
                 if (!safe) break;
                 independent_gpu_work |= next.graph.n_nodes > 0;
             }
+            // Advance only the immediately following, independent shared split.
+            // No copies/callbacks may be bypassed. Keep CUDA execution order:
+            // route readback -> resident FFN -> shared branch -> result join.
+            if (sched->moe_ffn->new_policy && task->allow_defer && !sched->callback_eval &&
+                    i + 2 < sched->n_splits && splits[i + 2].n_inputs == 0) {
+                auto & shared = splits[i + 2].graph;
+                for (int n = 0; n < shared.n_nodes; ++n) {
+                    if (shared.nodes[n]->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] ==
+                            GGML_MOE_RESIDENT_SHARED) task->early_shared = &shared;
+                }
+            }
             ggml_backend_sched_copy_inputs(sched, &splits[i + 1], sched->needs_sync, route);
             ec = ggml_backend_sched_moe_ffn_compute(sched, *task, split_backend);
+            if (task->early_shared_queued) {
+                 ++i; // already submitted exactly once, before the route wait
+                if (sched->moe_ffn->in_flight.owner) ++sched->moe_ffn->overlapped_gpu_splits;
+            }
+            task->early_shared = nullptr;
             ++i;
         } else {
             ec = ggml_backend_sched_eval(sched, split_backend, split, &route);
@@ -5318,8 +5483,14 @@ void ggml_backend_sched_moe_resident_release_cache(ggml_backend_sched_t sched) {
         f.finish(); f.wait_io(); f.finish_upload();
     }
 #ifdef GGML_USE_CUDA
-    for (int b = 0; b < sched->n_backends; ++b)
-        if (ggml_backend_is_cuda(sched->backends[b])) ggml_backend_cuda_trim_compute(sched->backends[b]);
+    for (int b = 0; b < sched->n_backends; ++b) {
+        if (!ggml_backend_is_cuda(sched->backends[b])) continue;
+        // Releasing residency also disables the backend-local direct attention
+        // selector immediately; the next graph scan is not required to make
+        // the policy transition safe.
+        ggml_backend_cuda_moe_set_resident_policy(sched->backends[b], 0, 0);
+        ggml_backend_cuda_trim_compute(sched->backends[b]);
+    }
 #endif
     if (sched->moe_ffn) {
         auto & f = *sched->moe_ffn;
@@ -5348,6 +5519,10 @@ void ggml_backend_sched_release_compute(ggml_backend_sched_t sched) {
         f.disabled = false;
     }
     for (int b = 0; b < sched->n_backends; ++b) {
+#ifdef GGML_USE_CUDA
+        if (ggml_backend_is_cuda(sched->backends[b]))
+            ggml_backend_cuda_moe_set_resident_policy(sched->backends[b], 0, 0);
+#endif
         auto & pools = sched->moe_resident[b];
         for (int p = 0; p < pools.n_pools; ++p) {
             ggml_backend_sched_moe_resident_clear_storage(&pools.pools[p]);

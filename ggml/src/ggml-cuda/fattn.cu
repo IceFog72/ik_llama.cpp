@@ -39,9 +39,22 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const ggml_tensor * mask = dst->src[3];
 
     ggml_cuda_set_device(ctx.device);
-    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const int32_t precision = KQV->op_params[3];
     const int32_t n_swa = KQV->op_params[4];
+
+    // profiler=new marks the context after the residency graph scan.  For
+    // Qwen3.6's 256-wide decode heads, use the quantized vector kernels so K/V
+    // stay quantized instead of being expanded into full-cache FP16 scratch.
+    // Keep this restricted to single-token ordinary attention until the other
+    // special-attention and batch shapes have their own numerical/performance
+    // validation. Unsupported types still take the existing path below.
+    const bool direct_quantized_kv =
+            ggml_cuda_fattn_vec_f16_direct_quantized_is_supported(ctx, dst);
+    if (direct_quantized_kv) {
+        ggml_cuda_flash_attn_ext_vec_f16(ctx, dst);
+        return;
+    }
 
     if (dst->src[5]) {
         if (ggml_cuda_dsa_attn_ext(ctx, dst)) {
@@ -185,9 +198,17 @@ bool ggml_cuda_fattn_is_supported(ggml_backend_cuda_context & ctx, const ggml_te
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
 
-    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const int32_t precision = KQV->op_params[3];
     const int32_t n_swa = KQV->op_params[4];
+
+    // Keep capability reporting aligned with the dispatch path. The
+    // residency-gated Q4 K/V selector is otherwise hidden behind the generic
+    // MMA/WMMA shape checks below.
+    if (ggml_cuda_fattn_vec_f16_direct_quantized_is_supported(ctx, dst)) {
+        return true;
+    }
+
     if (cc >= CC_OFFSET_AMD) {
         return precision == GGML_PREC_DEFAULT ? ggml_cuda_fattn_vec_f16_is_supported(ctx, dst)
                                               : ggml_cuda_fattn_vec_f32_is_supported(ctx, dst);

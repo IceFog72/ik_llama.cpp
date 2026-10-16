@@ -13,6 +13,21 @@ static void check(bool condition, const char * message) {
     }
 }
 
+static void test_unmarked_two_node_plan() {
+    ggml_tensor first{}, second{};
+    first.type = second.type = GGML_TYPE_F32;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        first.ne[d] = second.ne[d] = 1;
+        first.nb[d] = second.nb[d] = sizeof(float);
+    }
+    ggml_tensor * nodes[] = {&first, &second};
+    ggml_cgraph graph{};
+    graph.nodes = nodes;
+    graph.n_nodes = 2;
+    const auto plan = ggml_graph_plan(&graph, 2);
+    check(!plan.moe_pipeline, "ordinary two-node planning accepts source-less nodes");
+}
+
 struct history_fixture {
     ggml_backend_sched sched{};
     ggml_tensor ids_tensor{};
@@ -121,6 +136,61 @@ static void test_history_boundaries() {
             !ggml_backend_sched_moe_resident_ensure_route_use_counts(&fixture.sched, 2, -1),
             "invalid geometry is rejected");
 }
+
+#ifdef GGML_USE_CUDA
+static void test_completion_cost_policy() {
+    ggml_backend_sched_moe_ffn f{};
+    f.cpu_marginal_cost = {50.0};
+    f.cpu_samples.resize(1);
+    // Four width buckets, five miss-count entries. The single-token curve is
+    // intentionally non-linear so a last-miss removal is distinguishable from
+    // a simple marginal-frequency score.
+    f.cpu_samples[0].resize(20);
+    f.cpu_samples[0][1].count = 3; f.cpu_samples[0][1].exposed_us = 100;
+    f.cpu_samples[0][2].count = 3; f.cpu_samples[0][2].exposed_us = 230;
+    f.completion_routes.resize(1);
+    f.completion_routes[0].push_back({{1, 2}});
+    f.groups.resize(1);
+    f.groups[0].slots.resize(1);
+    f.groups[0].slots[0].layer = 0;
+    f.groups[0].slots[0].expert = 1;
+    f.groups[0].slot_index[(uint64_t(0) << 32) | 1u] = 0;
+
+    resident_route_costs costs(f, f.groups[0], 8);
+    const double add_gain = costs.delta(0, 2, true);
+    const double remove_loss = costs.delta(0, 1, false);
+    check(std::abs(add_gain - 100.0) < 1e-6,
+            "completion policy values removing the final CPU miss");
+    check(std::abs(remove_loss - 130.0) < 1e-6,
+            "completion policy values the victim layer regression");
+    check(std::abs(costs.replacement(0, 2, 0, 1)) < 1e-6,
+            "swapping co-selected experts preserves the CPU miss count");
+    check(std::abs(costs.replacement(0, 2, -1, -1) - 100.0) < 1e-6,
+            "filling a vacant slot has no eviction cost");
+    check(f.completion_cost_us(0, 3) >= f.completion_cost_us(0, 2),
+            "an unsampled miss count cannot dip below a measured lower count");
+
+    f.completion_routes[0].push_back({{3}});
+    resident_route_costs mixed(f, f.groups[0], 8);
+    check(std::abs(mixed.delta(0, 2, true) - 50.0) < 1e-6,
+            "expert value includes the probability of routes without it");
+    f.completion_routes[0].pop_back();
+
+    ggml_backend_sched sched{};
+    sched.moe_resident_layers = 1;
+    sched.moe_resident_n_expert = 8;
+    sched.moe_ffn = &f;
+    ggml_backend_sched_moe_ffn::task task;
+    task.layer = 0;
+    const int32_t route[] = {2, 2, 5, -1};
+    resident_record_completion_route(&sched, task, route, 1, 4);
+    resident_record_completion_route(&sched, task, route, 2, 2);
+    check(f.completion_routes[0].size() == 2,
+            "completion history records actual single-token routes only");
+    check(f.completion_routes[0].back().experts == std::vector<int32_t>({2, 5}),
+            "completion history stores sorted unique original expert IDs");
+}
+#endif
 
 static void test_identity() {
     ggml_tensor tensor{};
@@ -890,6 +960,8 @@ static void test_complete_ffn(bool combined, bool fail_cache, bool mixed_quant =
     check(!sched->moe_resident_grouping, "cache grouping defaults to off");
     ggml_backend_sched_set_moe_resident_grouping(sched, grouping);
     ggml_backend_sched_set_moe_resident_zero_fill(sched, !old_profiler);
+    // Batch fixtures explicitly exercise predictive admission as well.
+    ggml_backend_sched_set_moe_resident_predict(sched, prediction || verify_batch);
     ggml_backend_sched_set_moe_resident(sched, -1);
     auto * sources = ggml_init({4 * 1024 * 1024, nullptr, true});
     ggml_tensor * banks[layers][3]{}, * gpu_banks[layers][3]{};
@@ -985,15 +1057,49 @@ static void test_complete_ffn(bool combined, bool fail_cache, bool mixed_quant =
     bool injected = false;
     for (int r = 0; r < 6; ++r) {
         if (!fail_cache && !verify_batch && r == 3) {
-            // Replace the DOWN bank while this layer has a live cached expert.
-            // Repeating that expert makes stale slot reuse observable.
+            // Replace the DOWN bank for a layer with a live cached expert.
+            // Cache placement is deliberately adaptive and may keep a
+            // different layer than the old fixed-order policy, so select the
+            // actual live layer instead of assuming the last layer wins.
+            // The production path publishes this background upload at the
+            // next generation boundary; the fixture needs the same fence
+            // before inspecting slot identity inside one synthetic session.
+            sched->moe_ffn->finish_upload();
             int cached_expert = -1;
-            for (const auto & slot : sched->moe_ffn->groups[sched->moe_ffn->tasks[layers - 1]->group].slots)
-                if (slot.layer == layers - 1) { cached_expert = slot.expert; break; }
+            int cached_layer = -1;
+            for (size_t gi = 0; gi < sched->moe_ffn->groups.size() && cached_expert < 0; ++gi)
+                for (const auto & slot : sched->moe_ffn->groups[gi].slots)
+                    if (slot.layer >= 0) {
+                        cached_layer = slot.layer; cached_expert = slot.expert; break;
+                    }
+            if (cached_expert < 0) {
+                // Adaptive admission may have no history-backed promotion yet.
+                // Seed one real slot for this bank-identity regression rather
+                // than assuming a fixed layer or bypassing the upload path.
+                for (const auto & candidate : sched->moe_ffn->tasks) if (candidate &&
+                        candidate->group < sched->moe_ffn->groups.size()) {
+                    auto & group = sched->moe_ffn->groups[candidate->group];
+                    const auto vacant = std::find_if(group.slots.begin(), group.slots.end(),
+                            [](const ggml_backend_sched_moe_ffn::slot & slot) { return slot.layer < 0; });
+                    if (vacant == group.slots.end()) continue;
+                    const size_t position = size_t(vacant - group.slots.begin());
+                    resident_upload(*sched->moe_ffn, *candidate, 0, position, cuda);
+                    vacant->layer = candidate->layer; vacant->expert = 0;
+                    for (int b = 0; b < 3; ++b) {
+                        vacant->banks[b] = candidate->banks[b];
+                        vacant->data[b] = candidate->banks[b] ? candidate->banks[b]->data : nullptr;
+                    }
+                    group.slot_index[(uint64_t(candidate->layer) << 32)] = int(position);
+                    resident_mapping(sched, cuda, true);
+                    ggml_backend_synchronize(cuda);
+                    cached_layer = candidate->layer; cached_expert = 0;
+                    break;
+                }
+            }
             check(cached_expert >= 0, "bank identity regression starts with a live resident expert");
             GGML_ASSERT(cached_expert >= 0);
             routes[r][1] = routes[r][2] = routes[r][3] = cached_expert;
-            make_bank(layers - 1, 2, hidden, 1);
+            make_bank(cached_layer, 2, hidden, 1);
         }
         const size_t old_cache_bytes = sched->moe_ffn ? sched->moe_ffn->allocation_bytes : 0;
         if (!fail_cache && !zero_fill && !skip_growth && r == 5) {
@@ -1188,35 +1294,45 @@ static void test_complete_ffn(bool combined, bool fail_cache, bool mixed_quant =
             ggml_backend_sched_moe_resident_set_tokens(sched, future, tokens);
         }
         if (overlap && r == 0) {
-            // Fail the independent branch after the CPU job is submitted.
-            // The real scheduler must join it on the error exit before graph
-            // descriptors can be reused or freed, then allow a clean retry.
+            // Exercise errors both before CPU submission (early dispatch) and
+            // after submission (callbacks preserve ordinary split execution).
             static decltype(cuda->iface.graph_compute) original_compute;
             static ggml_tensor * failed_node;
             static ggml_backend_sched_t active_sched;
+            static bool expect_pending;
             original_compute = cuda->iface.graph_compute;
             failed_node = shared[0]; active_sched = sched;
             cuda->iface.graph_compute = [](ggml_backend_t backend, ggml_cgraph * subgraph) {
                 for (int j = 0; j < subgraph->n_nodes; ++j) if (subgraph->nodes[j] == failed_node) {
-                    check(active_sched->moe_ffn->in_flight.owner != nullptr,
-                            "independent GPU failure occurs with a pending CPU job");
+                    check((active_sched->moe_ffn->in_flight.owner != nullptr) == expect_pending,
+                            "shared dispatch has the expected CPU ownership at failure");
                     return GGML_STATUS_FAILED;
                 }
                 return original_compute(backend, subgraph);
             };
-            const auto failed_status = ggml_backend_sched_graph_compute(sched, graph);
+            for (bool callbacks : {false, true}) {
+                expect_pending = callbacks;
+                ggml_backend_sched_set_eval_callback(sched, callbacks ?
+                        +[](ggml_tensor *, bool, void *) { return 0; } : nullptr, nullptr);
+                const auto failed_status = ggml_backend_sched_graph_compute(sched, graph);
+                check(failed_status == GGML_STATUS_FAILED, "independent GPU failure reaches the caller");
+                check(!state.in_flight.owner && !state.busy,
+                        "error cleanup retires CPU ownership before a retry or graph reset");
+            }
+            ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
             cuda->iface.graph_compute = original_compute;
-            check(failed_status == GGML_STATUS_FAILED, "independent GPU failure reaches the caller");
-            check(!state.in_flight.owner && !state.busy,
-                    "error cleanup retires CPU ownership before a retry or graph reset");
         }
         const auto old_deferred = state.deferred_layers;
+        const auto old_early_shared = state.early_shared_splits;
         check(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS,
                 "complete FFN graph computes with masks and downstream weighting");
         if (overlap) {
             check(!state.in_flight.owner, "dependent graph completion retires CPU scratch ownership");
             if (r == 1) check(state.deferred_layers == old_deferred,
                     "an intervening CPU branch prevents deferred execution");
+            check(r == 1 ? state.early_shared_splits == old_early_shared :
+                    state.early_shared_splits > old_early_shared,
+                    "only independent CUDA shared work runs before host routing wait");
             for (const auto * node : shared) {
                 std::vector<float> values(activation.size());
                 ggml_backend_tensor_get(node, values.data(), 0, values.size() * sizeof(float));
@@ -1333,11 +1449,19 @@ static void test_complete_ffn(bool combined, bool fail_cache, bool mixed_quant =
 static void test_route_predictions() {
     ggml_backend_sched sched{};
     sched.moe_resident_slots = -1; sched.moe_resident_zero_fill = true;
+    check(!sched.moe_resident_predict, "expert prediction defaults to off");
     sched.moe_resident_layers = 3; sched.moe_resident_n_expert = 8;
     ggml_backend_sched_moe_ffn state;
     state.new_policy = true; sched.moe_ffn = &state;
     const int32_t route[] = {2, 2, -1, 7};
     int32_t next[] = {123};
+    ggml_backend_sched_moe_resident_predict(&sched, next, 1);
+    ggml_backend_sched_moe_resident_set_tokens(&sched, next, 1);
+    check(state.prediction_calls == 0 && state.route_tokens.empty() && state.learned_routes.empty(),
+            "disabled prediction ignores both draft and target tokens");
+    sched.moe_ffn = nullptr;
+    ggml_backend_sched_set_moe_resident_predict(&sched, true);
+    sched.moe_ffn = &state;
     for (int layer = 0; layer < 3; ++layer) for (int i = 0; i < 3; ++i)
         state.observe_token_route(123, layer, route, 4, 3, 8);
     ggml_backend_sched_moe_resident_predict(&sched, next, 1);
@@ -1590,6 +1714,10 @@ int main(int argc, char ** argv) {
     test_layout_capacity();
     test_history();
     test_history_boundaries();
+    test_unmarked_two_node_plan();
+#ifdef GGML_USE_CUDA
+    test_completion_cost_policy();
+#endif
     test_identity();
     test_hybrid_placement();
     test_cpu_repeated_routes();

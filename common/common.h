@@ -482,6 +482,7 @@ struct gpt_params {
     int  moe_resident_mib = 0; // auto cache cap per CUDA backend in MiB (0 = existing automatic budget)
     uint32_t moe_resident_ubatch = 0; // generation workspace ceiling; 0 disables adaptive workspace
     bool moe_resident_zero_fill = false; // false: old profiler; true: reuse-aware residency policy
+    bool moe_resident_predict = false; // opt-in token-conditioned expert forecasting and prefetch
     bool moe_resident_grouping = false; // layout-grouped complete cache; shared cache by default
     bool merge_qkv         = false; // if true, merge separate Q, K, V tensors into a single, contiguous tensor
     bool merge_up_gate_exps= false; // if true, merge ffn_up_exps and ffn_gate_exps into a single, contiguous tensor

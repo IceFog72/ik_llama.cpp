@@ -145,14 +145,141 @@ static void resident_mapping(ggml_backend_sched_t sched, ggml_backend_t gpu, boo
 }
 
 struct resident_candidate { int layer, expert; size_t group; double value; };
+
+static bool resident_has_expert(const ggml_backend_sched_moe_ffn::group & g,
+        int layer, int expert, int n_expert) {
+    if (layer < 0 || expert < 0 || expert >= n_expert) return false;
+    const auto found = g.slot_index.find((uint64_t(layer) << 32) | uint32_t(expert));
+    if (found == g.slot_index.end() || found->second < 0 || size_t(found->second) >= g.slots.size()) return false;
+    const auto & slot = g.slots[size_t(found->second)];
+    return slot.layer == layer && slot.expert == expert;
+}
+
+// One admission pass observes one stable slot map. Build all expert marginals
+// for a layer together, once, instead of replaying the route history inside
+// every candidate/victim comparison. This object never outlives the pass:
+// publishing/reserving slots cannot leave a stale cost snapshot behind.
+class resident_route_costs {
+    const ggml_backend_sched_moe_ffn & f;
+    const ggml_backend_sched_moe_ffn::group & group;
+    const int n_expert;
+    struct layer_costs {
+        bool ready = false;
+        std::vector<uint8_t> resident;
+        std::vector<int> misses;
+        std::vector<double> curve, gain, loss;
+    };
+    std::vector<layer_costs> layers;
+
+    const layer_costs * get(int layer) {
+        if (layer < 0 || size_t(layer) >= layers.size()) return nullptr;
+        auto & result = layers[size_t(layer)];
+        if (result.ready) return &result;
+        result.ready = true;
+        const auto & history = f.completion_routes[size_t(layer)];
+        result.resident.resize(size_t(n_expert));
+        result.gain.assign(size_t(n_expert), 0);
+        result.loss.assign(size_t(n_expert), 0);
+        for (int e = 0; e < n_expert; ++e)
+            result.resident[size_t(e)] = resident_has_expert(group, layer, e, n_expert);
+        size_t max_width = 0;
+        for (const auto & route : history) max_width = std::max(max_width, route.experts.size());
+        result.curve.resize(max_width + 2);
+        for (size_t m = 0; m < result.curve.size(); ++m)
+            result.curve[m] = f.completion_cost_us(layer, int(m), 1);
+        result.misses.reserve(history.size());
+        for (const auto & route : history) {
+            int misses = 0;
+            for (const int32_t e : route.experts) misses += !result.resident[size_t(e)];
+            result.misses.push_back(misses);
+            for (const int32_t e : route.experts) {
+                if (result.resident[size_t(e)])
+                    result.loss[size_t(e)] += result.curve[size_t(misses + 1)] - result.curve[size_t(misses)];
+                else
+                    result.gain[size_t(e)] += result.curve[size_t(misses)] - result.curve[size_t(misses - 1)];
+            }
+        }
+        return &result;
+    }
+public:
+    resident_route_costs(const ggml_backend_sched_moe_ffn & state,
+            const ggml_backend_sched_moe_ffn::group & bank_group, int experts)
+        : f(state), group(bank_group), n_expert(experts), layers(state.completion_routes.size()) {}
+
+    double delta(int layer, int expert, bool adding) {
+        if (expert < 0 || expert >= n_expert) return 0;
+        const auto * costs = get(layer);
+        if (!costs || costs->misses.empty()) return 0;
+        // Normalize over ALL observed routes, including those without this
+        // expert. A rare expert must not receive the same reuse probability
+        // as one selected on every token.
+        return (adding ? costs->gain[size_t(expert)] : costs->loss[size_t(expert)]) /
+                double(costs->misses.size());
+    }
+
+    double replacement(int add_layer, int add_expert, int victim_layer, int victim_expert) {
+        const auto * add = get(add_layer);
+        const auto * victim = get(victim_layer);
+        const size_t add_n = add ? add->misses.size() : 0;
+        const size_t victim_n = victim ? victim->misses.size() : 0;
+        if (add_layer != victim_layer) {
+            const double gain = add ? add->gain[size_t(add_expert)] : 0;
+            const double loss = victim ? victim->loss[size_t(victim_expert)] : 0;
+            return add_n + victim_n ? (gain - loss) / double(add_n + victim_n) : 0;
+        }
+        if (!add_n) return 0;
+        // For a same-layer swap, co-selected experts cancel. Preserve this
+        // nonlinear case using cached misses and curve values, without hash
+        // lookups or rebuilding the cost curve in the pair loop.
+        double total = 0;
+        const auto & history = f.completion_routes[size_t(add_layer)];
+        for (size_t i = 0; i < history.size(); ++i) {
+            const auto & ids = history[i].experts; // sorted, unique originals
+            const int change = int(std::binary_search(ids.begin(), ids.end(), victim_expert)) -
+                    int(std::binary_search(ids.begin(), ids.end(), add_expert));
+            const int before = add->misses[i];
+            total += add->curve[size_t(before)] - add->curve[size_t(before + change)];
+        }
+        return total / double(add_n);
+    }
+};
+
+static void resident_record_completion_route(ggml_backend_sched_t sched,
+        const ggml_backend_sched_moe_ffn::task & t, const int32_t * ids, int tokens, int k) {
+    if (!sched->moe_ffn || tokens != 1 || !ids || k <= 0 ||
+            t.layer < 0 || t.layer >= sched->moe_resident_layers) return;
+    auto & f = *sched->moe_ffn;
+    const int experts = sched->moe_resident_n_expert;
+    if (experts <= 0 || experts > 65535) return;
+    if (f.completion_routes.size() != size_t(sched->moe_resident_layers))
+        f.completion_routes.resize(size_t(sched->moe_resident_layers));
+    auto & history = f.completion_routes[size_t(t.layer)];
+    ggml_backend_sched_moe_ffn::completion_route sample;
+    sample.experts.reserve(size_t(k));
+    for (int i = 0; i < k; ++i) {
+        const int32_t e = ids[i];
+        if (e < 0 || e >= experts || std::find(sample.experts.begin(), sample.experts.end(), e) != sample.experts.end()) continue;
+        sample.experts.push_back(e);
+    }
+    std::sort(sample.experts.begin(), sample.experts.end());
+    if (sample.experts.empty()) return;
+    if (history.size() >= 64) history.erase(history.begin());
+    history.push_back(std::move(sample));
+    ++f.completion_route_samples;
+}
+
 static std::vector<resident_candidate> resident_candidates(ggml_backend_sched_t sched) {
     auto & f = *sched->moe_ffn;
     std::vector<resident_candidate> candidates;
+    std::vector<resident_route_costs> costs;
+    costs.reserve(f.groups.size());
+    for (const auto & group : f.groups) costs.emplace_back(f, group, sched->moe_resident_n_expert);
     for (const auto & t : f.tasks) if (t && f.live_task(*t)) {
         size_t bytes = 0; for (size_t stride : f.groups[t->group].strides) bytes += stride;
         if (!bytes) continue;
         for (int e = 0; e < sched->moe_resident_n_expert; ++e) {
-            const double value = f.reuse_value(t->layer, e, sched->moe_resident_n_expert, bytes);
+            const double value = f.reuse_value(t->layer, e, sched->moe_resident_n_expert, bytes) +
+                    costs[t->group].delta(t->layer, e, true) / bytes;
             if (value > 0) candidates.push_back({t->layer, e, t->group, value});
         }
     }
@@ -165,7 +292,22 @@ static std::vector<resident_candidate> resident_candidates(ggml_backend_sched_t 
 static bool ggml_backend_sched_moe_new_cache(ggml_backend_sched_t sched,
         ggml_backend_t gpu, bool resize) {
     auto & f = *sched->moe_ffn;
-    if (f.cache && !resize) return true;
+    if (!f.cache || resize) {
+        // Keep the attention selector disabled while a cache is being built or
+        // resized. Every failure path below then falls back to the established
+        // attention implementation instead of inheriting an old policy bit.
+        ggml_backend_cuda_moe_set_resident_policy(gpu, 0, 0);
+    }
+    if (f.cache && !resize) {
+        // Exact routes already update popularity once below. Replaying the
+        // history here would refresh the age of cold experts on every token.
+        // Re-assert after an explicit cache/compute release, without toggling
+        // the policy during ordinary decode scans.
+        f.profile_backend = gpu;
+        ggml_backend_cuda_moe_set_resident_policy(gpu,
+                sched->moe_resident_layers, sched->moe_resident_n_expert);
+        return true;
+    }
     if (f.disabled) return false;
     f.finish(); f.wait_io(); f.finish_upload();
     ggml_backend_synchronize(gpu);
@@ -178,14 +320,30 @@ static bool ggml_backend_sched_moe_new_cache(ggml_backend_sched_t sched,
     resident_history(sched);
     ggml_backend_sched_moe_new_collect(sched);
     const int device = ggml_backend_cuda_get_device(gpu);
-    if (!ggml_backend_sched_moe_decode_buffer(f.slot_map, sched->bufts[0], f.mapping.size() * sizeof(int32_t))) return false;
+    if (f.mapping.size() > std::numeric_limits<size_t>::max() / sizeof(int32_t) ||
+            !ggml_backend_sched_moe_decode_buffer(f.slot_map, sched->bufts[0],
+                f.mapping.size() * sizeof(int32_t))) return false;
     size_t free_bytes = 0, total = 0;
     ggml_backend_cuda_get_device_memory(device, &free_bytes, &total);
-    f.budget_bytes = ggml_backend_sched_moe_ffn_budget(sched, free_bytes + f.allocation_bytes, f.reserve_bytes);
+    if (f.allocation_bytes > std::numeric_limits<size_t>::max() - free_bytes) {
+        f.remember_cache(); f.clear_cache(); f.disabled = true; return false;
+    }
+    f.budget_bytes = ggml_backend_sched_moe_ffn_budget(sched,
+            free_bytes + f.allocation_bytes, f.reserve_bytes);
     const size_t gran = ggml_backend_cuda_moe_cache_granularity(device);
-    size_t padding = ggml_backend_buffer_get_size(f.slot_map) +
-            (f.histogram ? ggml_backend_buffer_get_size(f.histogram) : 0);
-    for (const auto & g : f.groups) for (size_t stride : g.strides) if (stride) padding += gran;
+    size_t padding = ggml_backend_buffer_get_size(f.slot_map);
+    const auto add_size = [](size_t & total, size_t value) {
+        if (value > std::numeric_limits<size_t>::max() - total) return false;
+        total += value;
+        return true;
+    };
+    if ((f.histogram && !add_size(padding, ggml_backend_buffer_get_size(f.histogram)))) {
+        f.remember_cache(); f.clear_cache(); f.disabled = true; return false;
+    }
+    for (const auto & g : f.groups) for (size_t stride : g.strides) if (stride &&
+            !add_size(padding, gran)) {
+        f.remember_cache(); f.clear_cache(); f.disabled = true; return false;
+    }
     std::vector<size_t> counts;
     size_t logical_bytes = 0;
     if (f.budget_bytes <= padding || !f.plan_cache(f.budget_bytes - padding,
@@ -228,7 +386,11 @@ static bool ggml_backend_sched_moe_new_cache(ggml_backend_sched_t sched,
     }
     if (f.cache && !f.virtual_cache) {
         // Platforms without VMM keep a fitting cache; growth is deferred.
-        if (f.allocation_bytes <= f.budget_bytes) return true;
+        if (f.allocation_bytes <= f.budget_bytes) {
+            ggml_backend_cuda_moe_set_resident_policy(gpu,
+                    sched->moe_resident_layers, sched->moe_resident_n_expert);
+            return true;
+        }
         f.remember_cache(); f.clear_cache();
     }
     f.remember_cache();
@@ -274,13 +436,25 @@ static bool ggml_backend_sched_moe_new_cache(ggml_backend_sched_t sched,
         size_t physical = 0;
         for (size_t gi = 0; gi < f.groups.size(); ++gi) {
             auto & g = f.groups[gi];
-            const size_t capacity = size_t(sched->moe_resident_layers) * sched->moe_resident_n_expert;
+            if (sched->moe_resident_layers <= 0 || sched->moe_resident_n_expert <= 0 ||
+                    size_t(sched->moe_resident_layers) > std::numeric_limits<size_t>::max() /
+                            size_t(sched->moe_resident_n_expert)) {
+                f.clear_cache(); f.disabled = true; return false;
+            }
+            const size_t capacity = size_t(sched->moe_resident_layers) *
+                    size_t(sched->moe_resident_n_expert);
             for (int b = 0; b < 3; ++b) if (g.strides[b]) {
-                if (!g.storage[b]) g.storage[b] = ggml_backend_cuda_moe_cache_new(device, capacity * g.strides[b]);
+                if (capacity > std::numeric_limits<size_t>::max() / g.strides[b]) {
+                    f.clear_cache(); f.disabled = true; return false;
+                }
+                if (!g.storage[b]) g.storage[b] = ggml_backend_cuda_moe_cache_new(device,
+                        capacity * g.strides[b]);
                 if (!g.storage[b] || !ggml_backend_cuda_moe_cache_resize(g.storage[b], counts[gi] * g.strides[b])) {
                     f.clear_cache(); f.disabled = true; return false;
                 }
-                physical += ggml_backend_buffer_get_size(g.storage[b]);
+                if (!add_size(physical, ggml_backend_buffer_get_size(g.storage[b]))) {
+                    f.clear_cache(); f.disabled = true; return false;
+                }
                 if (!f.cache) f.cache = g.storage[b]; // non-owning presence marker
             }
             g.slots.resize(counts[gi]);
@@ -298,8 +472,37 @@ static bool ggml_backend_sched_moe_new_cache(ggml_backend_sched_t sched,
         ggml_backend_buffer_clear(f.cache, 0);
         f.allocation_bytes = logical_bytes;
     }
-    // Fill vacant slots from bounded conversation history. Existing slots and
-    // their physical bytes survive a VMM resize; only genuinely new slots copy.
+    // Restore the most recently used entries after a non-VMM resize. The old
+    // cache was released before allocation, so its slot metadata alone is not
+    // enough: copy the weight slices again only when the graph still exposes
+    // the same bank identities. VMM resizing keeps its existing bytes and
+    // naturally skips this pass because those slots are already occupied.
+    if (!f.virtual_cache && !f.remembered.empty()) {
+        for (const auto & saved : f.remembered) {
+            if (saved.group >= f.groups.size() || saved.entry.layer < 0 ||
+                    saved.entry.expert < 0 || size_t(saved.entry.layer) >= f.tasks.size() ||
+                    !f.tasks[saved.entry.layer]) continue;
+            auto & task = *f.tasks[saved.entry.layer];
+            if (task.group != saved.group || !f.live_task(task) ||
+                    !ggml_backend_sched_moe_ffn_match(saved.entry, task, saved.entry.expert)) continue;
+            auto & group = f.groups[saved.group];
+            const uint64_t key = (uint64_t(saved.entry.layer) << 32) | uint32_t(saved.entry.expert);
+            if (group.slot_index.count(key)) continue;
+            const auto vacant = std::find_if(group.slots.begin(), group.slots.end(),
+                    [](const ggml_backend_sched_moe_ffn::slot & slot) { return slot.layer < 0; });
+            if (vacant == group.slots.end()) continue;
+            const size_t position = size_t(vacant - group.slots.begin());
+            resident_upload(f, task, saved.entry.expert, position, gpu);
+            *vacant = saved.entry;
+            vacant->used = ++f.clock;
+            group.slot_index[key] = int(position);
+            ++f.fills;
+        }
+    }
+
+    // Fill remaining vacant slots from bounded conversation history. Existing
+    // slots and their physical bytes survive a VMM resize; only genuinely new
+    // slots copy.
     for (const auto & c : candidates) {
         auto & g = f.groups[c.group];
         const uint64_t key = (uint64_t(c.layer) << 32) | uint32_t(c.expert);
@@ -319,6 +522,12 @@ static bool ggml_backend_sched_moe_new_cache(ggml_backend_sched_t sched,
     for (auto & g : f.groups) { g.victims.clear(); g.victim_epoch = UINT64_MAX; }
     resident_mapping(sched, gpu);
     ggml_backend_synchronize(gpu);
+    // Enable the backend-local direct decode selector only after the cache
+    // allocation and mapping succeeded. A failed allocation therefore leaves
+    // the established attention implementation selected.
+    f.profile_backend = gpu;
+    ggml_backend_cuda_moe_set_resident_policy(gpu,
+            sched->moe_resident_layers, sched->moe_resident_n_expert);
     fprintf(stderr, "ggml_backend_sched: moe-resident new cache=%zu MiB slots=%zu stable=%s history=%zu\n",
             f.allocation_bytes / 1048576, f.slot_count(), f.virtual_cache ? "yes" : "no", candidates.size());
     GGML_UNUSED(total);
@@ -373,13 +582,18 @@ static resident_admission resident_promote(ggml_backend_sched_t sched, ggml_back
         else ++f.window_deferred;
         return resident_admission::deferred;
     }
-    const auto value = [&](int layer, int expert) { return f.reuse_value(layer, expert, experts, bytes); };
+    resident_route_costs route_costs(f, g, experts);
+    const auto value = [&](int layer, int expert) {
+        return f.reuse_value(layer, expert, experts, bytes) +
+                route_costs.delta(layer, expert, false) / bytes;
+    };
     auto & candidates = f.admission_candidates;
     candidates.clear();
     for (const int e : missing) if (e >= 0 && e < experts &&
             !g.slot_index.count((uint64_t(t.layer) << 32) | uint32_t(e)) &&
             std::none_of(candidates.begin(), candidates.end(), [e](const auto & c) { return c.second == e; }))
-        candidates.emplace_back(f.reuse_value(t.layer, e, experts, bytes, prediction), e);
+        candidates.emplace_back(f.reuse_value(t.layer, e, experts, bytes, prediction) +
+                route_costs.delta(t.layer, e, true) / bytes, e);
     if (candidates.empty()) return resident_admission::rejected;
     // Cheap absolute rejection avoids a cache-wide ranking for one-off hints.
     const double minimum = 1.25 * f.upload_cost(bytes) / bytes;
@@ -399,7 +613,7 @@ static resident_admission resident_promote(ggml_backend_sched_t sched, ggml_back
     while (!candidates.empty() && admitted.size() < batch_limit) {
         const auto best = std::max_element(candidates.begin(), candidates.end());
         const int expert = best->second;
-        const double candidate_value = best->first;
+        const double candidate_reuse = f.reuse_value(t.layer, expert, experts, bytes, prediction);
         const double candidate_history = f.session_score(t.layer, expert, experts);
         candidates.erase(best);
         size_t victim = g.slots.size();
@@ -416,7 +630,17 @@ static resident_admission resident_promote(ggml_backend_sched_t sched, ggml_back
                 const size_t id = size_t(slot.layer) * experts + slot.expert;
                 if (id < f.forecast_probability.size() && f.forecast_probability[id] >= 0.75) continue;
             }
-            if (f.admission_allows(candidate_value, candidate_history, slot, experts, bytes, prediction)) { victim = pos; break; }
+            // This rejection used to run AFTER the expensive pair scoring.
+            if (slot.layer >= 0 && !prediction && candidate_history <
+                    2 * f.session_score(slot.layer, slot.expert, experts) + 2) continue;
+            const double replacement_delta = route_costs.replacement(
+                    t.layer, expert, slot.layer, slot.expert);
+            // replacement_delta already subtracts the victim's completion
+            // cost. Do not charge that loss a second time in victim_value.
+            const double replacement_value = candidate_reuse +
+                    replacement_delta / bytes;
+            if (f.admission_allows(replacement_value, candidate_history, slot, experts, bytes,
+                    prediction, f.reuse_value(slot.layer, slot.expert, experts, bytes))) { victim = pos; break; }
         }
         if (victim == g.slots.size()) { ++f.admission_rejected; continue; }
         ggml_backend_sched_moe_ffn::promotion::item item;
@@ -493,6 +717,7 @@ static resident_admission resident_promote(ggml_backend_sched_t sched, ggml_back
 static void resident_prefetch_prediction(ggml_backend_sched_t sched, ggml_backend_t gpu, int completed_layer = -1,
         const ggml_backend_sched_moe_ffn::task * active = nullptr,
         const std::vector<bool> * active_slots = nullptr, int64_t cpu_started = 0) {
+    if (!sched->moe_resident_predict) return;
     auto & f = *sched->moe_ffn;
     // Forecast protection expires when the actual route takes over; an active
     // invocation supplies its own slot protection until its reader fence.
@@ -553,6 +778,7 @@ static void resident_prefetch_prediction(ggml_backend_sched_t sched, ggml_backen
 
 static void resident_record_token_routes(ggml_backend_sched_t sched,
         const ggml_backend_sched_moe_ffn::task & t, const int32_t * ids, int tokens, int k) {
+    if (!sched->moe_resident_predict) return;
     auto & f = *sched->moe_ffn;
     if (f.route_tokens.size() != size_t(tokens)) return;
     const int experts = sched->moe_resident_n_expert;
@@ -585,7 +811,22 @@ static ggml_status resident_finish_ffn(ggml_backend_sched_t sched) {
     if (cpu_count || !gpu_count) {
         const int64_t join_started = ggml_time_us();
         const auto cpu_status = f.finish();
-        const int64_t exposed = std::max<int64_t>(1, ggml_time_us() - join_started);
+        if (t.timing_sample) {
+            const int n_workers = std::max(1, t.timing.n_workers);
+            const int stride = t.timing.worker_stride > 0 ? t.timing.worker_stride : t.timing.n_phases;
+            for (int worker = 0; worker < n_workers; ++worker) {
+                for (int phase = 0; phase < t.timing.n_phases; ++phase) {
+                    const size_t index = size_t(worker) * size_t(stride) + size_t(phase);
+                    f.cpu_phase_us[phase] += t.timing_phase_us[index];
+                    f.cpu_barrier_us[phase] += t.timing_barrier_us[index];
+                }
+            }
+            ++f.cpu_timing_samples;
+        }
+        // Preserve a genuinely zero exposed wait in diagnostics. Policy
+        // denominators handle sparse/zero samples separately; reporting must
+        // not invent one microsecond of CPU work.
+        const int64_t exposed = std::max<int64_t>(0, ggml_time_us() - join_started);
         if (t.allow_defer) f.deferred_join_us += exposed;
         // Independent GPU work may outlast this job. Admission must use CPU
         // execution time, not the later time at which its consumer joins it.
@@ -765,6 +1006,13 @@ static ggml_status ggml_backend_sched_moe_new_compute(ggml_backend_sched_t sched
         ++f.early_gpu_layers;
     }
     if (!has_resident) ++f.empty_gpu_layers;
+    if (t.early_shared) {
+        ggml_backend_sched_moe_new_observe(sched, t.early_shared->nodes[0], gpu);
+        status = ggml_backend_graph_compute_async(gpu, t.early_shared);
+        if (status != GGML_STATUS_SUCCESS) { ggml_backend_synchronize(gpu); return status; }
+        t.early_shared_queued = true;
+        ++f.early_shared_splits;
+    }
     const int64_t router_started = ggml_time_us();
     ggml_backend_event_synchronize(f.router_ready);
     f.router_wait_us += ggml_time_us() - router_started;
@@ -816,18 +1064,136 @@ static ggml_status ggml_backend_sched_moe_new_compute(ggml_backend_sched_t sched
             t.host_experts.nb[d] = t.host_experts.nb[d - 1] * t.host_experts.ne[d - 1];
         t.host_experts.data = f.cpu_experts.data();
         t.host_up.src[6] = &t.host_experts; t.host_down.src[3] = &t.host_experts;
-        t.host_up.op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = GGML_MOE_RESIDENT_CPU_ROUTES;
-        t.host_down.op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = GGML_MOE_RESIDENT_CPU_ROUTES;
+        // Build the row-to-expert mapping once. Both projections consume the
+        // same selected rows; the map remains task-owned until the CPU join.
+        const int64_t n_as64 = t.host_up.src[0]->ne[2];
+        const int64_t n_ids64 = t.host_ids.ne[0];
+        const int64_t n_tokens64 = t.host_ids.ne[1];
+        const bool shape_fits_int = n_as64 <= INT_MAX && n_ids64 <= INT_MAX && n_tokens64 <= INT_MAX;
+        const int n_as = shape_fits_int ? int(n_as64) : 0;
+        const int n_ids = shape_fits_int ? int(n_ids64) : 0;
+        const int n_tokens = shape_fits_int ? int(n_tokens64) : 0;
+        bool route_map_ok = shape_fits_int && n_as > 0 && n_ids > 0 && n_tokens > 0;
+        size_t map_rows = 0;
+        size_t route_capacity = 0;
+        const size_t size_max = std::numeric_limits<size_t>::max();
+        if (route_map_ok && (size_t(n_as) > size_max / size_t(n_ids) ||
+                size_t(n_as) * size_t(n_ids) > size_max / size_t(n_tokens))) {
+            route_map_ok = false;
+        } else if (route_map_ok) {
+            map_rows = size_t(n_as) * size_t(n_ids) * size_t(n_tokens);
+            route_capacity = size_t(n_ids) * size_t(n_tokens);
+            route_map_ok = size_t(n_as) <= size_max - map_rows &&
+                    size_t(n_as) + map_rows <= size_max / sizeof(uint64_t);
+        }
+        if (route_map_ok) {
+            t.route_map_words.assign(size_t(n_as) + map_rows, 0);
+            auto * map_counts = reinterpret_cast<int64_t *>(t.route_map_words.data());
+            struct route_map_pair { int32_t i1, i2; };
+            auto * map_entries = reinterpret_cast<route_map_pair *>(map_counts + n_as);
+            const size_t expert_capacity = size_t(n_ids) * size_t(n_tokens);
+            for (int64_t token = 0; token < n_tokens && route_map_ok; ++token) for (int id = 0; id < n_ids; ++id) {
+                const int32_t expert = ids[token * n_ids + id];
+                if (expert < 0) continue; // GPU-owned/masked route
+                if (expert >= n_as) { route_map_ok = false; break; }
+                const size_t count = size_t(map_counts[expert]);
+                if (count >= expert_capacity) { route_map_ok = false; break; }
+                const size_t offset = size_t(expert) * expert_capacity + count;
+                map_entries[offset] = { int32_t(id), int32_t(token) };
+                ++map_counts[expert];
+            }
+        }
+        if (route_map_ok) {
+            t.host_route_map = {};
+            t.host_route_map.type = GGML_TYPE_I32;
+            t.host_route_map.ne[0] = int64_t(t.route_map_words.size() * sizeof(uint64_t) / sizeof(int32_t));
+            t.host_route_map.ne[1] = t.host_route_map.ne[2] = t.host_route_map.ne[3] = 1;
+            t.host_route_map.nb[0] = sizeof(int32_t);
+            t.host_route_map.nb[1] = t.host_route_map.ne[0] * t.host_route_map.nb[0];
+            t.host_route_map.nb[2] = t.host_route_map.nb[1];
+            t.host_route_map.nb[3] = t.host_route_map.nb[2];
+            t.host_route_map.data = t.route_map_words.data();
+            t.host_up.src[8] = &t.host_route_map;
+            t.host_down.src[8] = &t.host_route_map;
+        } else {
+            // A malformed route must use the established graph path before
+            // any output is touched. Do not expose a partial immutable map.
+            t.route_map_words.clear();
+            t.host_route_map = {};
+            t.host_up.src[8] = nullptr;
+            t.host_down.src[8] = nullptr;
+        }
+        const char * disable_pipeline = std::getenv("GGML_MOE_RESIDENT_DISABLE_PIPELINE");
+        // The resident pipeline is calibrated for decode and the small MTP
+        // verification widths. Larger prompt batches keep the established
+        // two-node executor until a separate scratch/latency curve exists.
+        const bool use_pipeline = route_map_ok && n_tokens <= 4 &&
+                route_capacity <= size_t(INT_MAX) &&
+                ggml_moe_resident_pipeline_supported() && !f.cpu_experts.empty() &&
+                !(disable_pipeline && std::strcmp(disable_pipeline, "1") == 0);
+        const int cpu_marker = use_pipeline ? GGML_MOE_RESIDENT_CPU_PIPELINE : GGML_MOE_RESIDENT_CPU_ROUTES;
+        t.host_up.op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = cpu_marker;
+        t.host_down.op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = cpu_marker;
         f.cpu_batch_rows += cpu_count; f.cpu_batch_experts += f.cpu_experts.size();
         f.cpu_masked_quant_rows += k - cpu_count;
         t.host_nodes[0] = &t.host_up; t.host_nodes[1] = &t.host_down;
         t.host_graph = {}; t.host_graph.nodes = t.host_nodes; t.host_graph.n_nodes = 2;
+        // The CPU plan depends on tensor geometry and backend width, but not
+        // on the actual expert IDs in this invocation. Reuse it across the
+        // same decode shape; the backend work buffer remains its owner.
+        // The graph plan's resident pipeline bit is part of the cache key.
+        // Route IDs can be malformed while keeping the same tensor shape; in
+        // that case we must not reuse a pipeline plan for the fallback graph.
+        uint64_t plan_key = uint64_t(tokens) | (uint64_t(k) << 8) |
+                (uint64_t(f.cpu_experts.size()) << 16) |
+                (uint64_t(cpu_marker) << 32) | (uint64_t(route_map_ok) << 63);
+        for (const ggml_tensor * node : {&t.host_up, &t.host_down}) {
+            for (int d = 0; d < GGML_MAX_DIMS; ++d) plan_key = plan_key * 1315423911u + uint64_t(node->ne[d]);
+            for (int d = 0; d < GGML_MAX_DIMS; ++d) plan_key = plan_key * 1315423911u + uint64_t(node->nb[d]);
+            plan_key = plan_key * 1315423911u + uint64_t(node->type);
+            for (int p = 0; p < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); ++p)
+                plan_key = plan_key * 1315423911u + uint64_t(uint32_t(node->op_params[p]));
+            for (const ggml_tensor * src : node->src) if (src) {
+                plan_key = plan_key * 1315423911u + uint64_t(src->type);
+                for (int d = 0; d < GGML_MAX_DIMS; ++d)
+                    plan_key = plan_key * 1315423911u + uint64_t(src->ne[d]);
+                for (int d = 0; d < GGML_MAX_DIMS; ++d)
+                    plan_key = plan_key * 1315423911u + uint64_t(src->nb[d]);
+            }
+        }
+        t.cpu_plan_key = plan_key;
+        // The six phase labels are defined by the resident pipeline. The
+        // fallback two-node graph has only generic node phases, so sampling
+        // it into the pipeline report would claim up/quant/down timings that
+        // were never measured.
+        t.timing_sample = use_pipeline &&
+                ((++f.cpu_timing_jobs + uint64_t(std::max(0, t.layer)) * 17ull) & 63ull) == 0;
+        if (t.timing_sample) {
+            // The CPU backend may reduce the graph width, but never exceeds
+            // its configured worker count. Allocate the sink from that
+            // backend count instead of a fixed ceiling.
+            const int timing_workers = ggml_backend_cpu_thread_count(sched->backends[1]);
+            constexpr int timing_phases = 6;
+            // Keep each worker's counters on a separate 128-byte line. This
+            // is conservative on 64-byte hosts and avoids false sharing on
+            // platforms with wider destructive-interference sizes.
+            constexpr int timing_cacheline_slots = 128 / sizeof(uint64_t);
+            constexpr int timing_stride = ((timing_phases + timing_cacheline_slots - 1) /
+                    timing_cacheline_slots) * timing_cacheline_slots;
+            t.timing_phase_us.assign(size_t(timing_workers) * timing_stride, 0);
+            t.timing_barrier_us.assign(size_t(timing_workers) * timing_stride, 0);
+            t.timing = { t.timing_phase_us.data(), t.timing_barrier_us.data(), timing_workers,
+                timing_phases, timing_stride };
+        } else {
+            t.timing_phase_us.clear(); t.timing_barrier_us.clear(); t.timing = {};
+        }
         f.cpu = sched->backends[1];
         f.submit(t);
     }
     // Policy learning is not an input to this invocation's arithmetic. Run it
     // after submitting misses so its scans/allocations overlap the CPU job.
     // ids now contains the CPU mask; the task retains the actual original IDs.
+    resident_record_completion_route(sched, t, t.route_experts.data(), tokens, k / tokens);
     resident_record_token_routes(sched, t, t.route_experts.data(), tokens, k / tokens);
     for (int row = 0; row < k; ++row) {
         const int e = t.route_experts[row];

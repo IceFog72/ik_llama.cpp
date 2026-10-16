@@ -4653,7 +4653,9 @@ static __global__ void resident_histogram_kernel(const int32_t * ids, uint32_t *
 
 void ggml_backend_cuda_moe_profile(ggml_backend_t backend, uint32_t * histogram, int layers, int experts) {
     auto * ctx = (ggml_backend_cuda_context *)backend->context;
-    if (ctx->resident_histogram == histogram) return;
+    if (ctx->resident_histogram == histogram &&
+            ctx->resident_profile_layers == layers &&
+            ctx->resident_profile_experts == experts) return;
     // A captured graph embeds the histogram pointer. Callers fence before
     // changing ownership; never replay a capture against a freed histogram.
 #ifdef USE_CUDA_GRAPH
@@ -4663,6 +4665,20 @@ void ggml_backend_cuda_moe_profile(ggml_backend_t backend, uint32_t * histogram,
     ctx->resident_histogram = histogram;
     ctx->resident_profile_layers = layers;
     ctx->resident_profile_experts = experts;
+}
+
+void ggml_backend_cuda_moe_set_resident_policy(ggml_backend_t backend, int layers, int experts) {
+    auto * ctx = (ggml_backend_cuda_context *) backend->context;
+    // Attention policy is independent of histogram geometry. Observation
+    // must not toggle kernel selection or invalidate graphs every layer.
+    const bool enabled = layers > 0 && experts > 0;
+#ifdef USE_CUDA_GRAPH
+    if (ctx->resident_direct_quantized_kv != enabled) {
+        ctx->cur_graph = nullptr;
+        ctx->cuda_graphs.clear();
+    }
+#endif
+    ctx->resident_direct_quantized_kv = enabled;
 }
 
 static void resident_record_histogram(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {

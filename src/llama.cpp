@@ -7890,7 +7890,7 @@ static int llama_decode_internal(
         tim1 = ggml_time_us();
 #endif
         //fprintf(stderr, "%s: invoking llama_graph_compute\n", __func__);
-        if (cparams.moe_resident < 0 && cparams.moe_resident_zero_fill) {
+        if (cparams.moe_resident < 0 && cparams.moe_resident_zero_fill && cparams.moe_resident_predict) {
             bool single_sequence = u_batch.token && u_batch.n_tokens <= 4 && cparams.mtp_op_type == MTP_OP_NONE;
             for (int i = 0; single_sequence && i < u_batch.n_tokens; ++i) {
                 single_sequence = u_batch.n_seq_id[i] == 1 &&
@@ -9046,6 +9046,7 @@ struct llama_context_params llama_context_default_params() {
         /*.moe_resident                =*/ 0,
         /*.moe_resident_mib            =*/ 0,
         /*.moe_resident_zero_fill      =*/ false,
+        /*.moe_resident_predict        =*/ false,
         /*.moe_resident_grouping       =*/ false,
         /*.prefetch_experts            =*/ false,
         /*.prefetch_experts_threads    =*/ 0,
@@ -9596,6 +9597,7 @@ struct llama_context * llama_init_from_model(
     cparams.moe_resident_ubatch = params.moe_resident < 0 ? params.moe_resident_ubatch : 0;
     cparams.moe_resident_ubatch_auto = cparams.moe_resident_ubatch && params.moe_resident_ubatch_auto;
     cparams.moe_resident_zero_fill = params.moe_resident_zero_fill;
+    cparams.moe_resident_predict = params.moe_resident_predict;
     cparams.moe_resident_grouping = params.moe_resident_grouping;
     cparams.cuda_params      = params.cuda_params;
     cparams.mtp              = params.mtp;
@@ -9785,6 +9787,8 @@ struct llama_context * llama_init_from_model(
         LLAMA_LOG_INFO("%s: moe_resident profiler = %s\n", __func__,
                 cparams.moe_resident_zero_fill ? "new (reuse-aware cache)" : "old (positive fills only)");
         LLAMA_LOG_INFO("%s: moe_resident grouping = %s\n", __func__, cparams.moe_resident_grouping ? "layout" : "off");
+        LLAMA_LOG_INFO("%s: moe_resident prediction = %s\n", __func__,
+                cparams.moe_resident_zero_fill && cparams.moe_resident_predict ? "on" : "off");
     }
     if (cparams.moe_resident != 0) {
         LLAMA_LOG_INFO("%s: moe_resident = %s\n", __func__,
@@ -10154,6 +10158,7 @@ struct llama_context * llama_init_from_model(
             ggml_backend_sched_set_moe_resident_model_info(ctx->sched,
                     model->hparams.n_layer, model->hparams.n_expert, model->hparams.n_expert_used);
             ggml_backend_sched_set_moe_resident_zero_fill(ctx->sched, cparams.moe_resident_zero_fill);
+            ggml_backend_sched_set_moe_resident_predict(ctx->sched, cparams.moe_resident_predict);
             ggml_backend_sched_set_moe_resident_grouping(ctx->sched, cparams.moe_resident_grouping);
             ggml_backend_sched_set_moe_resident_budget(ctx->sched, size_t(cparams.moe_resident_mib) * 1024 * 1024);
             ggml_backend_sched_set_moe_resident(ctx->sched, cparams.moe_resident);
@@ -10190,6 +10195,7 @@ struct llama_context * llama_init_from_model(
                     ggml_backend_sched_set_moe_resident_model_info(ctx->sched,
                             model->hparams.n_layer, model->hparams.n_expert, model->hparams.n_expert_used);
                     ggml_backend_sched_set_moe_resident_zero_fill(ctx->sched, cparams.moe_resident_zero_fill);
+                    ggml_backend_sched_set_moe_resident_predict(ctx->sched, cparams.moe_resident_predict);
                     ggml_backend_sched_set_moe_resident_grouping(ctx->sched, cparams.moe_resident_grouping);
                     ggml_backend_sched_set_moe_resident_budget(ctx->sched, size_t(cparams.moe_resident_mib) * 1024 * 1024);
                     ggml_backend_sched_set_moe_resident(ctx->sched, cparams.moe_resident);
@@ -13505,6 +13511,7 @@ void llama_moe_resident_release_cache(struct llama_context * ctx) {
 }
 
 void llama_moe_resident_predict(struct llama_context * ctx, const llama_token * tokens, int32_t n) {
+    if (!ctx || !ctx->cparams.moe_resident_predict) return;
     if (!ctx || ctx->cparams.moe_resident >= 0 || !ctx->cparams.moe_resident_zero_fill) return;
     ggml_backend_sched_moe_resident_predict(ctx->sched, tokens, n);
 }

@@ -886,6 +886,7 @@ struct ggml_cuda_graph;
 struct ggml_backend_cuda_context {
     uint32_t * resident_histogram = nullptr;
     int resident_profile_layers = 0, resident_profile_experts = 0;
+    bool resident_direct_quantized_kv = false;
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;

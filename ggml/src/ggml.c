@@ -22,6 +22,14 @@
 #include "iqk/iqk_config.h"
 #endif
 
+bool ggml_moe_resident_pipeline_supported(void) {
+#if GGML_USE_IQK_MULMAT && defined(GGML_EXPERT_CHUNKING)
+    return true;
+#else
+    return false;
+#endif
+}
+
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
 #elif !defined(__FreeBSD__) && !defined(__NetBSD__) && !defined(__OpenBSD__)
@@ -3020,6 +3028,230 @@ struct ggml_compute_state_shared {
 
     enum ggml_status ec;
 };
+
+static inline size_t ggml_cplan_timing_index(
+        const struct ggml_cplan_timing * timing, int worker, int phase) {
+    const int stride = timing->worker_stride > 0 ? timing->worker_stride : timing->n_phases;
+    return (size_t) worker * (size_t) stride + (size_t) phase;
+}
+
+// State shared by the resident per-expert CPU pipeline. The storage lives in
+// the graph work buffer so it is created and destroyed with one invocation;
+// no scheduler-owned pointer is read by a generic GGML worker.
+enum ggml_moe_pipeline_state {
+    GGML_MOE_PIPE_WAIT_UP = 0,
+    GGML_MOE_PIPE_UP = 1,
+    GGML_MOE_PIPE_WAIT_QUANT = 2,
+    GGML_MOE_PIPE_QUANT = 3,
+    GGML_MOE_PIPE_WAIT_DOWN = 4,
+    GGML_MOE_PIPE_DOWN = 5,
+    GGML_MOE_PIPE_DONE = 6,
+    GGML_MOE_PIPE_ERROR = 7,
+};
+
+struct ggml_moe_pipeline_meta {
+    atomic_int completed;
+    atomic_int error;
+    atomic_flag lock;
+    int32_t n_experts;
+};
+
+// One record belongs to one unique original expert. The counters are kept
+// separate for every phase so an index from a completed phase can never be
+// reused by a later phase. State release/acquire operations publish the data
+// written by the preceding phase before a dependent worker can read it.
+struct ggml_moe_pipeline_record {
+    atomic_int up_next;
+    atomic_int up_remaining;
+    atomic_int quant_next;
+    atomic_int quant_remaining;
+    atomic_int down_next;
+    atomic_int down_remaining;
+    atomic_int state;
+    int32_t up_tasks;
+    int32_t quant_tasks;
+    int32_t down_tasks;
+};
+
+struct ggml_moe_pipeline_row {
+    int32_t i1;
+    int32_t i2;
+};
+
+// Defined with the other scalar activation helpers below; the resident
+// compatibility path is located earlier in this translation unit.
+static inline float ggml_gelu_f32(float x);
+static inline float ggml_silu_f32(float x);
+
+static void ggml_moe_pipeline_make_quant_tensor(
+        const struct ggml_tensor * src, struct ggml_tensor * dst,
+        enum ggml_type type, void * data) {
+    *dst = *src;
+    dst->type = type;
+    dst->data = data;
+    dst->nb[0] = ggml_type_size(type);
+    dst->nb[1] = ggml_row_size(type, src->ne[0]);
+    dst->nb[2] = dst->nb[1] * src->ne[1];
+    dst->nb[3] = dst->nb[2] * src->ne[2];
+}
+
+static bool ggml_moe_pipeline_quantize_input(
+        const struct ggml_tensor * src, struct ggml_tensor * dst,
+        const struct ggml_tensor * ids, enum ggml_type type, int ith, int nth) {
+    const ggml_from_float_t from_float = type_traits[type].from_float;
+    if (!from_float || src->type != GGML_TYPE_F32 || !src->data || !dst->data ||
+            !ids || !ids->data || ids->type != GGML_TYPE_I32 ||
+            src->ne[1] <= 0 || ids->ne[0] % src->ne[1] != 0 || ids->ne[1] != src->ne[2] ||
+            src->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) return false;
+    const int64_t source_rows = src->ne[1] * src->ne[2];
+    const int32_t * route_ids = (const int32_t *) ids->data;
+    for (int64_t row = ith; row < source_rows; row += nth) {
+        const int64_t i1 = row % src->ne[1];
+        const int64_t i2 = row / src->ne[1];
+        // A broadcast activation row may serve several selected experts.
+        // Quantize it once when at least one of those routes remains on the
+        // CPU. This avoids duplicate writes when workers process the route
+        // map in parallel and leaves all-GPU source rows untouched.
+        bool needed = false;
+        for (int64_t selected = i1; selected < ids->ne[0]; selected += src->ne[1]) {
+            if (route_ids[i2 * ids->ne[0] + selected] >= 0) {
+                needed = true;
+                break;
+            }
+        }
+        if (!needed) continue;
+        const float * in = (const float *)((const char *) src->data +
+                i1 * src->nb[1] + i2 * src->nb[2]);
+        void * out = (void *)((char *) dst->data + i1 * dst->nb[1] + i2 * dst->nb[2]);
+        from_float(in, out, src->ne[0]);
+    }
+    return true;
+}
+
+static void ggml_moe_pipeline_clear_masked(
+        const struct ggml_tensor * dst, const struct ggml_tensor * ids, int ith, int nth) {
+    if (!dst || !ids || ids->type != GGML_TYPE_I32 || ids->ne[0] != dst->ne[1] ||
+            ids->ne[1] != dst->ne[2] || ids->ne[2] != 1 || ids->ne[3] != 1) return;
+    const int64_t rows = ids->ne[0] * ids->ne[1];
+    const int32_t * route_ids = (const int32_t *) ids->data;
+    for (int64_t row = ith; row < rows; row += nth) {
+        if (route_ids[row] >= 0) continue;
+        const int64_t i1 = row % ids->ne[0];
+        const int64_t i2 = row / ids->ne[0];
+        memset((char *) dst->data + i1 * dst->nb[1] + i2 * dst->nb[2], 0,
+                (size_t) dst->ne[0] * sizeof(float));
+    }
+}
+
+static bool ggml_moe_pipeline_quantize_expert(
+        const struct ggml_tensor * src, struct ggml_tensor * dst,
+        const int64_t * counts, const struct ggml_moe_pipeline_row * rows,
+        int expert, int ith, int nth) {
+    const ggml_from_float_t from_float = type_traits[dst->type].from_float;
+    if (!from_float || src->type != GGML_TYPE_F32) return false;
+    const int64_t count = counts[expert];
+    const struct ggml_moe_pipeline_row * expert_rows = rows +
+            (size_t) expert * (size_t) src->ne[1] * (size_t) src->ne[2];
+    for (int64_t index = ith; index < count; index += nth) {
+        const int32_t i1 = expert_rows[index].i1;
+        const int32_t i2 = expert_rows[index].i2;
+        const float * in = (const float *)((const char *) src->data +
+                (int64_t) i1 * src->nb[1] + (int64_t) i2 * src->nb[2]);
+        void * out = (void *)((char *) dst->data +
+                (int64_t) i1 * dst->nb[1] + (int64_t) i2 * dst->nb[2]);
+        from_float(in, out, src->ne[0]);
+    }
+    return true;
+}
+
+// IQK intentionally declines a few legacy quants (including Q4_0). Keep the
+// resident pipeline useful for those banks by using the existing GGML dot
+// primitive over the same immutable route slices. This is a compatibility
+// fallback inside the pipeline, not a second routing implementation.
+static void ggml_moe_pipeline_scalar_down(
+        const struct ggml_tensor * weights, const char * weight_base,
+        const struct ggml_tensor * input, struct ggml_tensor * output,
+        int expert, const int64_t * counts,
+        const void * rows_data, int ith, int nth) {
+    const ggml_vec_dot_t dot = type_traits[weights->type].vec_dot;
+    GGML_ASSERT(dot && input->type == type_traits[weights->type].vec_dot_type);
+    const int64_t count = counts[expert];
+    const struct ggml_moe_pipeline_row * rows = (const struct ggml_moe_pipeline_row *) rows_data;
+    const struct ggml_moe_pipeline_row * expert_rows = rows +
+            (size_t) expert * (size_t) output->ne[1] * (size_t) output->ne[2];
+    const int64_t nr0 = weights->ne[1];
+    const char * weight = weight_base ? weight_base :
+            (const char *) weights->data + (size_t) expert * weights->nb[2];
+    for (int64_t r = ith; r < nr0; r += nth) {
+        const char * weight_row = weight + (size_t) r * weights->nb[1];
+        for (int64_t j = 0; j < count; ++j) {
+            const int32_t selected = expert_rows[j].i1;
+            const int32_t token = expert_rows[j].i2;
+            // MUL_MAT_ID permits the activation to be broadcast across the
+            // selected-expert axis. The output row stays selected, but the
+            // input row wraps to the actual activation stride.
+            const char * input_row = (const char *) input->data +
+                    (size_t) (selected % input->ne[1]) * input->nb[1] + (size_t) token * input->nb[2];
+            float * out = (float *) ((char *) output->data +
+                    (size_t) selected * output->nb[1] + (size_t) token * output->nb[2]);
+            dot(input->ne[0], out + r, 0, weight_row, 0, input_row, 0, 1);
+        }
+    }
+}
+
+static float ggml_moe_pipeline_activate(float value, enum ggml_unary_op op) {
+    switch (op) {
+        case GGML_UNARY_OP_GELU: return ggml_gelu_f32(value);
+        case GGML_UNARY_OP_RELU: return value > 0.0f ? value : 0.0f;
+        case GGML_UNARY_OP_SILU: return ggml_silu_f32(value);
+        case GGML_UNARY_OP_SIGMOID: return 1.0f / (1.0f + expf(-value));
+        default: GGML_ABORT("resident pipeline: unsupported fused activation");
+    }
+}
+
+static void ggml_moe_pipeline_scalar_up_gate(
+        const struct ggml_tensor * up_weights, const char * up_base,
+        const struct ggml_tensor * gate_weights, const char * gate_base,
+        const struct ggml_tensor * input, struct ggml_tensor * output, int expert,
+        const int64_t * counts, const void * rows_data,
+        const float * up_bias, const float * gate_bias, enum ggml_unary_op op,
+        float limit, int ith, int nth) {
+    const ggml_vec_dot_t dot = type_traits[up_weights->type].vec_dot;
+    GGML_ASSERT(dot && input->type == type_traits[up_weights->type].vec_dot_type);
+    const int64_t count = counts[expert];
+    const struct ggml_moe_pipeline_row * rows = (const struct ggml_moe_pipeline_row *) rows_data;
+    const struct ggml_moe_pipeline_row * expert_rows = rows +
+            (size_t) expert * (size_t) output->ne[1] * (size_t) output->ne[2];
+    const int64_t nr0 = up_weights->ne[1];
+    if (!up_base) up_base = (const char *) up_weights->data + (size_t) expert * up_weights->nb[2];
+    if (!gate_base) gate_base = (const char *) gate_weights->data + (size_t) expert * gate_weights->nb[2];
+    for (int64_t r = ith; r < nr0; r += nth) {
+        const char * up_row = up_base + (size_t) r * up_weights->nb[1];
+        const char * gate_row = gate_base + (size_t) r * gate_weights->nb[1];
+        for (int64_t j = 0; j < count; ++j) {
+            const int32_t selected = expert_rows[j].i1;
+            const int32_t token = expert_rows[j].i2;
+            // MUL_MAT_ID permits the activation to be broadcast across the
+            // selected-expert axis. The output row stays selected, but the
+            // input row wraps to the actual activation stride.
+            const char * input_row = (const char *) input->data +
+                    (size_t) (selected % input->ne[1]) * input->nb[1] + (size_t) token * input->nb[2];
+            float up_value = 0.0f, gate_value = 0.0f;
+            dot(input->ne[0], &up_value, 0, up_row, 0, input_row, 0, 1);
+            dot(input->ne[0], &gate_value, 0, gate_row, 0, input_row, 0, 1);
+            if (up_bias) up_value += up_bias[r];
+            if (gate_bias) gate_value += gate_bias[r];
+            float activated = ggml_moe_pipeline_activate(gate_value, op);
+            if (limit > 1e-6f) {
+                activated = MIN(activated, limit);
+                up_value = MAX(-limit, MIN(limit, up_value));
+            }
+            float * out = (float *) ((char *) output->data +
+                    (size_t) selected * output->nb[1] + (size_t) token * output->nb[2]);
+            out[r] = up_value * activated;
+        }
+    }
+}
 
 struct ggml_compute_state {
     ggml_thread_t thrd;
@@ -18550,7 +18782,8 @@ static int ggml_compute_forward_mul_mat(
 // They stay immutable until the resident CPU job joins. Ordinary nodes and
 // GPU descriptors never use this private input/marker contract.
 static const struct ggml_tensor * ggml_moe_resident_cpu_routes(const struct ggml_tensor * dst, int n_experts) {
-    if (dst->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] != GGML_MOE_RESIDENT_CPU_ROUTES) return NULL;
+    const int marker = dst->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1];
+    if (marker != GGML_MOE_RESIDENT_CPU_ROUTES && marker != GGML_MOE_RESIDENT_CPU_PIPELINE) return NULL;
     const struct ggml_tensor * list = dst->src[dst->op == GGML_OP_MOE_FUSED_UP_GATE ? 6 : 3];
     GGML_ASSERT(list && list->type == GGML_TYPE_I32 && list->ne[0] >= 0 && list->ne[0] <= n_experts &&
             list->ne[1] == 1 && list->ne[2] == 1 && list->ne[3] == 1 &&
@@ -18561,6 +18794,19 @@ static const struct ggml_tensor * ggml_moe_resident_cpu_routes(const struct ggml
     return list;
 }
 
+// The resident scheduler may provide an immutable mapping built once after
+// router readback. Layout is the same as the private matrix workspace used by
+// MUL_MAT_ID: int64_t counts[n_experts] followed by
+// { int32_t selected_row, int32_t token_row } entries for every expert.
+// The map is shared by the up/gate and down projections of one invocation.
+static const struct ggml_tensor * ggml_moe_resident_cpu_route_map(const struct ggml_tensor * dst) {
+    const int marker = dst->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1];
+    if (marker != GGML_MOE_RESIDENT_CPU_ROUTES && marker != GGML_MOE_RESIDENT_CPU_PIPELINE) return NULL;
+    const struct ggml_tensor * map = dst->src[8];
+    if (!map || !map->data || map->type != GGML_TYPE_I32 || map->ne[1] != 1 || map->ne[2] != 1 || map->ne[3] != 1) return NULL;
+    return map;
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -18569,6 +18815,9 @@ static void ggml_compute_forward_mul_mat_id(
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids = dst->src[2];
     const struct ggml_tensor * cpu_routes = ggml_moe_resident_cpu_routes(dst, src0->ne[2]);
+    const struct ggml_tensor * cpu_route_map = ggml_moe_resident_cpu_route_map(dst);
+    const bool pipeline = params->shared->cplan && params->shared->cplan->moe_pipeline &&
+            dst->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] == GGML_MOE_RESIDENT_CPU_PIPELINE;
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -18613,7 +18862,7 @@ static void ggml_compute_forward_mul_mat_id(
         int32_t i2;
     };
 
-    int64_t * matrix_row_counts = (int64_t *) (wdata_src1_end); // [n_as]
+    int64_t * matrix_row_counts = cpu_route_map ? (int64_t *) cpu_route_map->data : (int64_t *) (wdata_src1_end); // [n_as]
     struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *)(matrix_row_counts + n_as); // [n_as][n_tokens * n_ids]
 
     if (src1->type != vec_dot_type) {
@@ -18650,12 +18899,12 @@ static void ggml_compute_forward_mul_mat_id(
             if (i02 < 0 || i02 >= n_as) {
                 // This is needed for SER. If fewer experts have been activated for this row, we need to
                 // clear it, else there could be garbage that leads to NaNs later on.
-                memset((char *)dst->data + id*dst->nb[1] + iid1*dst->nb[2], 0, dst->ne[0]*sizeof(float));
+                if (!pipeline) memset((char *)dst->data + id*dst->nb[1] + iid1*dst->nb[2], 0, dst->ne[0]*sizeof(float));
             }
         }
     }
 
-    if (ith == 0) {
+    if (ith == 0 && !cpu_route_map) {
         // initialize matrix_row_counts
         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
 
@@ -18673,14 +18922,27 @@ static void ggml_compute_forward_mul_mat_id(
         }
     }
 
-    if (ith == 0) {
+    if (ith == 0 && !pipeline) {
         atomic_store(&params->shared->current_chunk, nth);
     }
 
-    ggml_barrier(params->shared);
+    if (!pipeline) ggml_barrier(params->shared);
 
 #if GGML_USE_IQK_MULMAT
 #if defined GGML_EXPERT_CHUNKING
+    if (pipeline) {
+        const int cur_a = ((const int32_t *) cpu_routes->data)[0];
+        if (!iqk_mul_mat_moe(ne01, matrix_row_counts[cur_a], ne00, ne11,
+                    src0->type, (const char *)src0->data + cur_a*nb02, nb01,
+                    vec_dot_type, (const char *)((src1->type == vec_dot_type) ? src1->data : params->wdata),
+                    ggml_row_size(vec_dot_type, ne10), (float *)dst->data, nb1, nb2,
+                    matrix_rows + cur_a*ne12*n_ids, ith, nth)) {
+            ggml_moe_pipeline_scalar_down(src0,
+                    (const char *) src0->data + (size_t) cur_a * nb02,
+                    src1, dst, cur_a, matrix_row_counts, matrix_rows, ith, nth);
+        }
+        return;
+    }
     // Q2_0 has no IQK kernel; all threads must take the scalar fallback together.
     if (type != GGML_TYPE_Q2_0 && ne13 == 1 && dst->type == GGML_TYPE_F32) {
         const void * wdata_mm    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
@@ -18905,6 +19167,9 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     const struct ggml_tensor * src0_2 = dst->src[1];
     const struct ggml_tensor * src0 = src0_1; // so GGML_TENSOR_BINARY_OP_LOCALS works
     const struct ggml_tensor * cpu_routes = ggml_moe_resident_cpu_routes(dst, src0->ne[2]);
+    const struct ggml_tensor * cpu_route_map = ggml_moe_resident_cpu_route_map(dst);
+    const bool pipeline = params->shared->cplan && params->shared->cplan->moe_pipeline &&
+            dst->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] == GGML_MOE_RESIDENT_CPU_PIPELINE;
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -18948,7 +19213,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
         int32_t i2;
     };
 
-    int64_t * matrix_row_counts = (int64_t *) (wdata_src1_end); // [n_as]
+    int64_t * matrix_row_counts = cpu_route_map ? (int64_t *) cpu_route_map->data : (int64_t *) (wdata_src1_end); // [n_as]
     struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *)(matrix_row_counts + n_as); // [n_as][n_tokens * n_ids]
 
     if (src1->type != vec_dot_type) {
@@ -18984,12 +19249,12 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
             if (i02 < 0 || i02 >= n_as) {
                 // This is needed for SER. If fewer experts have been activated for this row, we need to
                 // clear it, else there could be garbage that leads to NaNs later on.
-                memset((char *)dst->data + id*dst->nb[1] + iid1*dst->nb[2], 0, dst->ne[0]*sizeof(float));
+                if (!pipeline) memset((char *)dst->data + id*dst->nb[1] + iid1*dst->nb[2], 0, dst->ne[0]*sizeof(float));
             }
         }
     }
 
-    if (ith == 0) {
+    if (ith == 0 && !cpu_route_map && !pipeline) {
         // initialize matrix_row_counts
         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
 
@@ -19008,6 +19273,45 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     }
 
 #if defined GGML_EXPERT_CHUNKING
+
+    if (pipeline) {
+        const int cur_a = ((const int32_t *) cpu_routes->data)[0];
+        const char * src0_1_cur, * src0_2_cur, * up_b_cur = NULL, * gate_b_cur = NULL;
+        if (src0_2) {
+            src0_1_cur = (const char *) src0_1->data + cur_a*nb02;
+            src0_2_cur = (const char *) src0_2->data + cur_a*nb02;
+            up_b_cur   = up_b   ? (const char *)up_b->data + cur_a*nb41 : NULL;
+            gate_b_cur = gate_b ? (const char *)gate_b->data + cur_a*nb51 : NULL;
+        } else {
+            src0_2_cur = (const char *) src0_1->data + cur_a*nb02;
+            src0_1_cur = src0_2_cur + nb02/2;
+            if (up_b) {
+                GGML_ASSERT(!gate_b);
+                gate_b_cur = (const char *)up_b->data + cur_a*nb41;
+                up_b_cur   = gate_b_cur + nb41/2;
+            }
+        }
+        const float limit = *(const float *)(dst->op_params + 1);
+        if (!iqk_moe_fused_up_gate(src0_2 ? ne01 : ne01/2,
+                    matrix_row_counts[cur_a], ne00, ne11, dst->op_params[0],
+                    type, src0_1_cur, src0_2_cur, nb01,
+                    vec_dot_type, (const char *)((src1->type == vec_dot_type) ? src1->data : params->wdata),
+                    ggml_row_size(vec_dot_type, ne10), up_b_cur, gate_b_cur,
+                    (float *)dst->data, nb1, nb2,
+                    matrix_rows + cur_a*ne12*n_ids, limit, ith, nth)) {
+            struct ggml_tensor up_weights = *src0_1;
+            struct ggml_tensor gate_weights = src0_2 ? *src0_2 : *src0_1;
+            if (!src0_2) {
+                up_weights.ne[1] = gate_weights.ne[1] = ne01 / 2;
+            }
+            ggml_moe_pipeline_scalar_up_gate(&up_weights, src0_1_cur,
+                    &gate_weights, src0_2_cur, src1, dst, cur_a,
+                    matrix_row_counts, matrix_rows, (const float *) up_b_cur,
+                    (const float *) gate_b_cur, (enum ggml_unary_op) dst->op_params[0],
+                    limit, ith, nth);
+        }
+        return;
+    }
 
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, nth);
@@ -19125,6 +19429,215 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     }
 #endif
 #undef MMID_MATRIX_ROW
+}
+
+// Execute the resident projections as a bounded per-expert state machine. The
+// route map is immutable and shared by both local descriptors. UP and DOWN
+// are split into row chunks; intermediate rows are quantized into an
+// expert-owned buffer during QUANT, so a different worker may safely claim
+// DOWN without borrowing another worker's scratch.
+static void ggml_compute_forward_moe_resident_pipeline(
+        const struct ggml_compute_params * params,
+        const struct ggml_tensor * up,
+        const struct ggml_tensor * down) {
+    const struct ggml_cplan * cplan = params->shared->cplan;
+    GGML_ASSERT(cplan->moe_pipeline && cplan->moe_pipeline_meta_size > 0);
+
+    struct ggml_moe_pipeline_meta * meta =
+            (struct ggml_moe_pipeline_meta *) cplan->work_data;
+    struct ggml_moe_pipeline_record * records =
+            (struct ggml_moe_pipeline_record *)((uint8_t *) meta + sizeof(*meta));
+    const struct ggml_tensor * experts = up->src[6];
+    GGML_ASSERT(experts && experts->type == GGML_TYPE_I32 && experts->ne[0] > 0);
+    const int n_experts = (int) experts->ne[0];
+    const int32_t * expert_ids = (const int32_t *) experts->data;
+    const int n_as = (int) up->src[0]->ne[2];
+    GGML_ASSERT(up->src[8] && up->src[8]->data);
+    const int64_t * map_counts = (const int64_t *) up->src[8]->data;
+    const struct ggml_moe_pipeline_row * map_rows =
+            (const struct ggml_moe_pipeline_row *)(map_counts + n_as);
+    const enum ggml_type vec_type = cplan->moe_pipeline_vec_type;
+    const size_t input_offset = cplan->moe_pipeline_input_offset;
+    const size_t quant_offset = cplan->moe_pipeline_quant_offset;
+    const size_t quant_stride = cplan->moe_pipeline_quant_stride;
+    const int up_rows = up->src[1] ? (int) up->src[0]->ne[1] : (int) up->src[0]->ne[1] / 2;
+    const int down_rows = (int) down->src[0]->ne[1];
+    const int up_chunks = MAX(1, MIN(params->nth, up_rows / 32));
+    const int down_chunks = MAX(1, MIN(params->nth, down_rows / 32));
+    const int64_t callback_started = cplan->timing ? ggml_time_us() : 0;
+
+    struct ggml_tensor input_q, intermediate_q;
+    ggml_moe_pipeline_make_quant_tensor(up->src[2], &input_q, vec_type,
+            cplan->work_data + input_offset);
+    ggml_moe_pipeline_make_quant_tensor(down->src[1], &intermediate_q, vec_type, NULL);
+
+    if (params->ith == 0) {
+        memset(meta, 0, sizeof(*meta));
+        meta->n_experts = n_experts;
+        atomic_flag_clear(&meta->lock);
+        atomic_store(&meta->completed, 0);
+        atomic_store(&meta->error, 0);
+        for (int i = 0; i < meta->n_experts; ++i) {
+            struct ggml_moe_pipeline_record * record = &records[i];
+            if (expert_ids[i] < 0 || expert_ids[i] >= n_as || map_counts[expert_ids[i]] <= 0) {
+                atomic_store_explicit(&meta->error, 1, memory_order_release);
+                record->up_tasks = record->quant_tasks = record->down_tasks = 0;
+                atomic_init(&record->up_next, 0);
+                atomic_init(&record->up_remaining, 0);
+                atomic_init(&record->quant_next, 0);
+                atomic_init(&record->quant_remaining, 0);
+                atomic_init(&record->down_next, 0);
+                atomic_init(&record->down_remaining, 0);
+                atomic_init(&record->state, GGML_MOE_PIPE_ERROR);
+                continue;
+            }
+            atomic_init(&record->up_next, 0);
+            atomic_init(&record->up_remaining, up_chunks);
+            atomic_init(&record->quant_next, 0);
+            atomic_init(&record->quant_remaining, (int) map_counts[expert_ids[i]]);
+            atomic_init(&record->down_next, 0);
+            atomic_init(&record->down_remaining, down_chunks);
+            atomic_init(&record->state, GGML_MOE_PIPE_WAIT_UP);
+            record->up_tasks = up_chunks;
+            record->quant_tasks = (int32_t) map_counts[expert_ids[i]];
+            record->down_tasks = down_chunks;
+        }
+    }
+    int64_t barrier_started = cplan->timing ? ggml_time_us() : 0;
+    ggml_barrier(params->shared);
+    if (cplan->timing) cplan->timing->barrier_us[ggml_cplan_timing_index(cplan->timing, params->ith, 0)] +=
+            (uint64_t) MAX(0, ggml_time_us() - barrier_started);
+    GGML_ASSERT(meta->n_experts == n_experts);
+
+    int64_t phase_started = cplan->timing ? ggml_time_us() : 0;
+    // The route IDs are the original MUL_MAT_ID selector tensor in src[3].
+    // input_q is only the destination descriptor for the quantized activation;
+    // passing it as ids makes the type/shape validation fail before the
+    // pipeline can claim any expert work.
+    if (!ggml_moe_pipeline_quantize_input(up->src[2], &input_q, up->src[3], vec_type,
+                params->ith, params->nth)) {
+        atomic_store_explicit(&meta->error, 1, memory_order_release);
+    }
+    if (cplan->timing) cplan->timing->phase_us[ggml_cplan_timing_index(cplan->timing, params->ith, 0)] +=
+            (uint64_t) MAX(0, ggml_time_us() - phase_started);
+    barrier_started = cplan->timing ? ggml_time_us() : 0;
+    ggml_barrier(params->shared);
+    if (cplan->timing) cplan->timing->barrier_us[ggml_cplan_timing_index(cplan->timing, params->ith, 0)] +=
+            (uint64_t) MAX(0, ggml_time_us() - barrier_started);
+
+    // Valid CPU rows are fully overwritten by UP/DOWN. Clear only masked rows
+    // that may still be copied back for invalid routes; GPU-owned rows are
+    // excluded by the packed result path and need no host write.
+    ggml_moe_pipeline_clear_masked(up, up->src[3], params->ith, params->nth);
+    ggml_moe_pipeline_clear_masked(down, down->src[2], params->ith, params->nth);
+    barrier_started = cplan->timing ? ggml_time_us() : 0;
+    ggml_barrier(params->shared);
+    if (cplan->timing) cplan->timing->barrier_us[ggml_cplan_timing_index(cplan->timing, params->ith, 0)] +=
+            (uint64_t) MAX(0, ggml_time_us() - barrier_started);
+
+    for (;;) {
+        if (params->ith == 0 && cplan->abort_callback &&
+                cplan->abort_callback(cplan->abort_callback_data)) {
+            atomic_store_explicit(&meta->error, 1, memory_order_release);
+        }
+        if (atomic_load_explicit(&meta->error, memory_order_acquire)) break;
+        int claimed = -1, claimed_phase = GGML_MOE_PIPE_UP, claimed_task = -1;
+        const int64_t wait_started = cplan->timing ? ggml_time_us() : 0;
+        // Prefer dependent work, but scan all experts so one large expert
+        // cannot monopolize the team while other UP work is ready.
+        for (int pass = 0; pass < 3 && claimed < 0; ++pass) {
+            for (int i = 0; i < meta->n_experts && claimed < 0; ++i) {
+                struct ggml_moe_pipeline_record * record = &records[i];
+                int wanted = pass == 0 ? GGML_MOE_PIPE_WAIT_DOWN :
+                    pass == 1 ? GGML_MOE_PIPE_WAIT_QUANT : GGML_MOE_PIPE_WAIT_UP;
+                int running = pass == 0 ? GGML_MOE_PIPE_DOWN :
+                    pass == 1 ? GGML_MOE_PIPE_QUANT : GGML_MOE_PIPE_UP;
+                atomic_int * next = pass == 0 ? &record->down_next :
+                    pass == 1 ? &record->quant_next : &record->up_next;
+                int tasks = pass == 0 ? record->down_tasks :
+                    pass == 1 ? record->quant_tasks : record->up_tasks;
+                // The first claimant publishes the running phase. Other
+                // workers may join an already-running phase; accepting only
+                // WAIT_* here would serialize every expert onto one worker.
+                int expected = wanted;
+                atomic_compare_exchange_strong_explicit(&record->state, &expected, running,
+                        memory_order_acq_rel, memory_order_acquire);
+                if (atomic_load_explicit(&record->state, memory_order_acquire) != running) continue;
+                const int task = atomic_fetch_add_explicit(next, 1, memory_order_relaxed);
+                if (task >= tasks) continue;
+                claimed = i; claimed_phase = running; claimed_task = task;
+            }
+        }
+        if (cplan->timing) cplan->timing->phase_us[ggml_cplan_timing_index(cplan->timing, params->ith, 4)] +=
+                (uint64_t) MAX(0, ggml_time_us() - wait_started);
+
+        if (claimed < 0) {
+            if (atomic_load_explicit(&meta->error, memory_order_acquire) ||
+                    atomic_load_explicit(&meta->completed, memory_order_acquire) >= meta->n_experts) break;
+            sched_yield();
+            continue;
+        }
+
+        int32_t expert_id = expert_ids[claimed];
+        struct ggml_tensor expert_list = {0};
+        expert_list.type = GGML_TYPE_I32;
+        expert_list.ne[0] = 1;
+        expert_list.ne[1] = expert_list.ne[2] = expert_list.ne[3] = 1;
+        expert_list.nb[0] = sizeof(int32_t);
+        expert_list.nb[1] = expert_list.nb[2] = expert_list.nb[3] = sizeof(int32_t);
+        expert_list.data = &expert_id;
+
+        struct ggml_compute_params local = *params;
+        local.ith = claimed_task;
+        local.nth = claimed_phase == GGML_MOE_PIPE_UP ? records[claimed].up_tasks :
+                records[claimed].down_tasks;
+
+        if (claimed_phase == GGML_MOE_PIPE_UP) {
+            struct ggml_tensor up_local = *up;
+            up_local.src[6] = &expert_list;
+            up_local.src[2] = &input_q;
+            phase_started = cplan->timing ? ggml_time_us() : 0;
+            ggml_compute_forward_mul_mat_id_up_gate(&local, &up_local);
+            if (cplan->timing) cplan->timing->phase_us[ggml_cplan_timing_index(cplan->timing, params->ith, 1)] +=
+                    (uint64_t) MAX(0, ggml_time_us() - phase_started);
+            if (atomic_fetch_sub_explicit(&records[claimed].up_remaining, 1, memory_order_acq_rel) == 1) {
+                atomic_store_explicit(&records[claimed].state, GGML_MOE_PIPE_WAIT_QUANT, memory_order_release);
+            }
+        } else if (claimed_phase == GGML_MOE_PIPE_QUANT) {
+            struct ggml_tensor q_local = intermediate_q;
+            q_local.data = cplan->work_data + quant_offset + (size_t) claimed * quant_stride;
+            phase_started = cplan->timing ? ggml_time_us() : 0;
+            // One claim owns exactly one route row. A stride of one would
+            // re-quantize every subsequent row and race with their owners.
+            if (!ggml_moe_pipeline_quantize_expert(down->src[1], &q_local, map_counts, map_rows,
+                        expert_id, claimed_task, records[claimed].quant_tasks)) {
+                atomic_store_explicit(&meta->error, 1, memory_order_release);
+                atomic_store_explicit(&records[claimed].state, GGML_MOE_PIPE_ERROR, memory_order_release);
+            } else if (atomic_fetch_sub_explicit(&records[claimed].quant_remaining, 1, memory_order_acq_rel) == 1) {
+                atomic_store_explicit(&records[claimed].state, GGML_MOE_PIPE_WAIT_DOWN, memory_order_release);
+            }
+            if (cplan->timing) cplan->timing->phase_us[ggml_cplan_timing_index(cplan->timing, params->ith, 2)] +=
+                    (uint64_t) MAX(0, ggml_time_us() - phase_started);
+        } else {
+            struct ggml_tensor down_local = *down;
+            down_local.src[3] = &expert_list;
+            intermediate_q.data = cplan->work_data + quant_offset + (size_t) claimed * quant_stride;
+            down_local.src[1] = &intermediate_q;
+            phase_started = cplan->timing ? ggml_time_us() : 0;
+            ggml_compute_forward_mul_mat_id(&local, &down_local);
+            if (cplan->timing) cplan->timing->phase_us[ggml_cplan_timing_index(cplan->timing, params->ith, 3)] +=
+                    (uint64_t) MAX(0, ggml_time_us() - phase_started);
+            if (atomic_fetch_sub_explicit(&records[claimed].down_remaining, 1, memory_order_acq_rel) == 1) {
+                atomic_store_explicit(&records[claimed].state, GGML_MOE_PIPE_DONE, memory_order_release);
+                atomic_fetch_add_explicit(&meta->completed, 1, memory_order_acq_rel);
+            }
+        }
+    }
+
+    if (atomic_load_explicit(&meta->error, memory_order_acquire) && params->ith == 0)
+        params->shared->ec = GGML_STATUS_FAILED;
+    if (cplan->timing) cplan->timing->phase_us[ggml_cplan_timing_index(cplan->timing, params->ith, 5)] +=
+            (uint64_t) MAX(0, ggml_time_us() - callback_started);
 }
 
 static void ggml_compute_forward_mul_mat_up_gate(
@@ -29306,6 +29819,24 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
     return n_tasks;
 }
 
+static bool ggml_moe_size_mul(size_t a, size_t b, size_t * out) {
+    if (a != 0 && b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
+static bool ggml_moe_size_add(size_t a, size_t b, size_t * out) {
+    if (b > SIZE_MAX - a) return false;
+    *out = a + b;
+    return true;
+}
+
+static bool ggml_moe_size_pad(size_t value, size_t alignment, size_t * out) {
+    if (alignment == 0 || value > SIZE_MAX - (alignment - 1)) return false;
+    *out = GGML_PAD(value, alignment);
+    return true;
+}
+
 struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threads) {
     if (n_threads <= 0) {
         n_threads = GGML_DEFAULT_N_THREADS;
@@ -29525,11 +30056,101 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
         work_size = MAX(work_size, cur);
     }
 
-    if (work_size > 0) {
+    cplan.n_threads = MIN(max_tasks, n_threads);
+
+    // A resident pipeline owns a shared quantized activation, one quantized
+    // intermediate buffer per active expert, and a private fallback scratch
+    // slice per worker. Ordinary graphs keep the historical work area.
+    bool pipeline_graph = false;
+    int pipeline_experts = 0;
+    size_t pipeline_input_size = 0;
+    size_t pipeline_quant_stride = 0;
+    enum ggml_type pipeline_vec_type = GGML_TYPE_COUNT;
+    if (ggml_moe_resident_pipeline_supported() && cgraph->n_nodes == 2) {
+        const struct ggml_tensor * first = cgraph->nodes[0];
+        const struct ggml_tensor * second = cgraph->nodes[1];
+        const int marker = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1;
+        const struct ggml_tensor * experts = first->src[6];
+        const struct ggml_tensor * activation = first->src[2];
+        const struct ggml_tensor * intermediate = second->src[1];
+        if (first->src[0]) pipeline_vec_type = type_traits[first->src[0]->type].vec_dot_type;
+        pipeline_graph = first->op_params[marker] == GGML_MOE_RESIDENT_CPU_PIPELINE &&
+                second->op_params[marker] == GGML_MOE_RESIDENT_CPU_PIPELINE &&
+                first->op == GGML_OP_MOE_FUSED_UP_GATE && second->op == GGML_OP_MUL_MAT_ID &&
+                experts && experts->type == GGML_TYPE_I32 && experts->ne[0] > 0 &&
+                first->src[0] && second->src[0] &&
+                experts->ne[0] <= INT_MAX && first->src[0]->ne[2] > 0 &&
+                first->src[0]->ne[2] <= INT_MAX && first->src[3] &&
+                first->src[3]->ne[0] > 0 && first->src[3]->ne[0] <= INT_MAX &&
+                first->src[3]->ne[1] > 0 && first->src[3]->ne[1] <= INT_MAX &&
+                experts->ne[1] == 1 && experts->ne[2] == 1 && experts->ne[3] == 1 &&
+                activation && activation->type == GGML_TYPE_F32 && intermediate &&
+                intermediate->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(first->src[3]) && first->src[3]->nb[0] == sizeof(int32_t) &&
+                (!first->src[4] || first->src[4]->type == GGML_TYPE_F32) &&
+                (!first->src[5] || first->src[5]->type == GGML_TYPE_F32) &&
+                (first->op_params[0] == GGML_UNARY_OP_GELU ||
+                 first->op_params[0] == GGML_UNARY_OP_RELU ||
+                 first->op_params[0] == GGML_UNARY_OP_SILU ||
+                 first->op_params[0] == GGML_UNARY_OP_SIGMOID) &&
+                activation->ne[1] > 0 && first->src[3]->ne[0] % activation->ne[1] == 0 &&
+                activation->ne[2] == first->src[3]->ne[1] && activation->ne[3] == 1 &&
+                intermediate->ne[1] == first->src[3]->ne[0] &&
+                intermediate->ne[2] == first->src[3]->ne[1] && intermediate->ne[3] == 1 &&
+                first->src[0]->ne[1] > 0 && first->src[0]->ne[1] <= INT_MAX &&
+                second->src[0]->ne[1] > 0 && second->src[0]->ne[1] <= INT_MAX &&
+                type_traits[first->src[0]->type].vec_dot_type ==
+                        type_traits[second->src[0]->type].vec_dot_type &&
+                pipeline_vec_type != GGML_TYPE_COUNT && type_traits[pipeline_vec_type].from_float &&
+                ggml_is_contiguous(activation) && ggml_is_contiguous(intermediate);
+        if (pipeline_graph) pipeline_experts = (int) experts->ne[0];
+        if (pipeline_graph) {
+            const size_t input_row = ggml_row_size(pipeline_vec_type, activation->ne[0]);
+            const size_t quant_row = ggml_row_size(pipeline_vec_type, intermediate->ne[0]);
+            size_t input_bytes = 0, quant_rows = 0, quant_bytes = 0;
+            pipeline_graph = input_row > 0 && quant_row > 0 &&
+                    ggml_moe_size_mul(input_row, (size_t) ggml_nrows(activation), &input_bytes) &&
+                    ggml_moe_size_pad(input_bytes, CACHE_LINE_SIZE, &pipeline_input_size) &&
+                    ggml_moe_size_mul((size_t) intermediate->ne[1], (size_t) intermediate->ne[2], &quant_rows) &&
+                    ggml_moe_size_mul(quant_row, quant_rows, &quant_bytes) &&
+                    ggml_moe_size_pad(quant_bytes, CACHE_LINE_SIZE, &pipeline_quant_stride) &&
+                    pipeline_input_size > 0 && pipeline_quant_stride > 0;
+        }
+    }
+
+    if (pipeline_graph) {
+        size_t meta_raw = 0, meta = 0, input_end = 0, quant_bytes = 0;
+        size_t quant_offset = 0, workers_offset = 0, worker_bytes = 0;
+        size_t stride = 0;
+        const bool layout_ok =
+                ggml_moe_size_pad(MAX((size_t) 1, work_size), CACHE_LINE_SIZE, &stride) &&
+                ggml_moe_size_mul((size_t) pipeline_experts, sizeof(struct ggml_moe_pipeline_record), &quant_bytes) &&
+                ggml_moe_size_add(sizeof(struct ggml_moe_pipeline_meta), quant_bytes, &meta_raw) &&
+                ggml_moe_size_pad(meta_raw, CACHE_LINE_SIZE, &meta) &&
+                ggml_moe_size_add(meta, pipeline_input_size, &input_end) &&
+                ggml_moe_size_pad(input_end, CACHE_LINE_SIZE, &quant_offset) &&
+                ggml_moe_size_mul(pipeline_quant_stride, (size_t) pipeline_experts, &quant_bytes) &&
+                ggml_moe_size_add(quant_offset, quant_bytes, &workers_offset) &&
+                ggml_moe_size_mul(stride, (size_t) cplan.n_threads, &worker_bytes) &&
+                ggml_moe_size_add(workers_offset, worker_bytes, &work_size);
+        if (layout_ok) {
+            cplan.moe_pipeline = true;
+            cplan.moe_pipeline_meta_size = meta;
+            cplan.moe_pipeline_work_stride = stride;
+            cplan.moe_pipeline_input_offset = meta;
+            cplan.moe_pipeline_input_size = pipeline_input_size;
+            cplan.moe_pipeline_quant_offset = quant_offset;
+            cplan.moe_pipeline_quant_stride = pipeline_quant_stride;
+            cplan.moe_pipeline_workers_offset = workers_offset;
+            cplan.moe_pipeline_vec_type = pipeline_vec_type;
+        } else {
+            pipeline_graph = false;
+        }
+    }
+    if (!pipeline_graph && work_size > 0) {
         work_size += CACHE_LINE_SIZE*(n_threads - 1);
     }
 
-    cplan.n_threads = MIN(max_tasks, n_threads);
     cplan.work_size = work_size;
     cplan.work_data = NULL;
 
@@ -29548,8 +30169,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_params params = {
         /*.ith   =*/ state->ith,
         /*.nth   =*/ state->shared->n_threads,
-        /*.wsize =*/ cplan->work_size,
-        /*.wdata =*/ cplan->work_data,
+        /*.wsize =*/ cplan->moe_pipeline ? cplan->moe_pipeline_work_stride : cplan->work_size,
+        /*.wdata =*/ cplan->moe_pipeline ? cplan->work_data + cplan->moe_pipeline_workers_offset +
+                (size_t) state->ith * cplan->moe_pipeline_work_stride : cplan->work_data,
         /*.shared=*/ state->shared,
     };
 
@@ -29566,7 +30188,26 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #if IK_PRINT_TIMING
         int64_t tim1 = ggml_time_us();
 #endif
-        node_n = ggml_compute_forward(&params, node, cgraph, node_n);
+        const int timing_phase = !cplan->moe_pipeline && cplan->timing &&
+                node_n < cplan->timing->n_phases ? node_n : -1;
+        const int64_t timing_started = timing_phase >= 0 ? ggml_time_us() : 0;
+        if (cplan->moe_pipeline && node_n == 0) {
+            GGML_ASSERT(cgraph->n_nodes == 2);
+#if GGML_USE_IQK_MULMAT
+            ggml_compute_forward_moe_resident_pipeline(&params, cgraph->nodes[0], cgraph->nodes[1]);
+#else
+            GGML_ABORT("resident pipeline requires IQK");
+#endif
+            // The pipeline owns both marked nodes. The outer barrier below
+            // remains the graph-level publication edge for later nodes.
+            node_n = 1;
+        } else {
+            node_n = ggml_compute_forward(&params, node, cgraph, node_n);
+        }
+        if (timing_phase >= 0) {
+            cplan->timing->phase_us[ggml_cplan_timing_index(cplan->timing, state->ith, timing_phase)] +=
+                    (uint64_t) MAX(0, ggml_time_us() - timing_started);
+        }
 #if IK_PRINT_TIMING
         int64_t tim2 = ggml_time_us();
         t_eval += tim2 - tim1;
@@ -29576,7 +30217,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             state->shared->ec = GGML_STATUS_ABORTED;
         }
 
+        const int64_t barrier_started = timing_phase >= 0 ? ggml_time_us() : 0;
         ggml_barrier(state->shared);
+        if (timing_phase >= 0) {
+            cplan->timing->barrier_us[ggml_cplan_timing_index(cplan->timing, state->ith, timing_phase)] +=
+                    (uint64_t) MAX(0, ggml_time_us() - barrier_started);
+        }
 
         if (state->shared->ec != GGML_STATUS_SUCCESS) {
             break;

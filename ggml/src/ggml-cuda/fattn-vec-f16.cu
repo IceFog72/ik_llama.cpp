@@ -69,6 +69,8 @@ void ggml_cuda_flash_attn_ext_vec_f16(ggml_backend_cuda_context & ctx, ggml_tens
     FATTN_VEC_F16_CASE(128, GGML_TYPE_F16,  GGML_TYPE_F16)
 
     FATTN_VEC_F16_CASE(256, GGML_TYPE_F16, GGML_TYPE_F16)
+    FATTN_VEC_F16_CASE(256, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0)
+    FATTN_VEC_F16_CASE(256, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0)
     FATTN_VEC_F16_CASE(256, GGML_TYPE_Q8_0,GGML_TYPE_Q8_0)
 
     FATTN_VEC_F16_CASE(128, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL)
@@ -87,6 +89,8 @@ void ggml_cuda_flash_attn_ext_vec_f16(ggml_backend_cuda_context & ctx, ggml_tens
     FATTN_VEC_F16_CASE( 64, GGML_TYPE_F16, GGML_TYPE_F16)
     FATTN_VEC_F16_CASE(128, GGML_TYPE_F16, GGML_TYPE_F16)
     FATTN_VEC_F16_CASE(256, GGML_TYPE_F16, GGML_TYPE_F16)
+    FATTN_VEC_F16_CASE(256, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0)
+    FATTN_VEC_F16_CASE(256, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0)
     FATTN_VEC_F16_CASE(256, GGML_TYPE_Q8_0,GGML_TYPE_Q8_0)
 
     FATTN_VEC_F16_CASE(128, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL)
@@ -102,7 +106,31 @@ void ggml_cuda_flash_attn_ext_vec_f16(ggml_backend_cuda_context & ctx, ggml_tens
     on_no_fattn_vec_case(Q->ne[0], V->ne[0]);
 }
 
-bool ggml_cuda_fattn_vec_f16_is_supported([[maybe_unused]] ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+bool ggml_cuda_fattn_vec_f16_direct_quantized_is_supported(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const int32_t precision = dst->op_params[3];
+    const int32_t n_swa = dst->op_params[4];
+    // src[5] carries sink/min-max/other special-attention metadata. The
+    // direct vector path has no equivalent handling, so leave those tensors
+    // on the established dispatcher. K/V dimensions must match the 256-wide
+    // Pascal decode deliberately uses the FP32 vector path in the generic
+    // dispatcher because FP16 online-softmax accumulation changes logits.
+    // Keep this residency shortcut on architectures where its FP16 math has
+    // the same precision policy as the existing decode path.
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= CC_TURING &&
+            ctx.resident_direct_quantized_kv &&
+            !dst->src[5] && Q->ne[1] == 1 && Q->ne[0] == 256 &&
+            K->ne[0] == 256 && V->ne[0] == 256 && n_swa == 0 &&
+            precision == GGML_PREC_DEFAULT && K->type == GGML_TYPE_Q4_0 &&
+            (V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q8_0);
+}
+
+bool ggml_cuda_fattn_vec_f16_is_supported(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    if (ggml_cuda_fattn_vec_f16_direct_quantized_is_supported(ctx, dst)) return true;
     auto K = dst->src[1];
     auto V = dst->src[2];
     if (K->ne[0] != V->ne[0]) {

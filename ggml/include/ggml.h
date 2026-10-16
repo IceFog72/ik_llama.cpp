@@ -845,6 +845,20 @@ extern "C" {
     // maximum number of logical CPU ids that can be pinned via ggml_cplan.cpu_affinity
     #define GGML_MAX_CPU_AFFINITY 1024
 
+    // Optional sampled timing storage for scheduler-private CPU jobs. Each
+    // worker owns its slots, so the executor can write without a hot lock.
+    // phase_us and barrier_us have worker_stride entries per worker. The
+    // stride is padded by the private resident executor to keep worker writes
+    // on separate cache lines. A zero stride preserves the old packed layout
+    // for ordinary callers.
+    struct ggml_cplan_timing {
+        uint64_t * phase_us;
+        uint64_t * barrier_us;
+        int n_workers;
+        int n_phases;
+        int worker_stride;
+    };
+
     struct ggml_cplan {
         size_t    work_size; // size of work buffer, calculated by `ggml_graph_plan()`
         uint8_t * work_data; // work buffer, to be allocated by caller before calling to `ggml_graph_compute()`
@@ -861,6 +875,21 @@ extern "C" {
         // optional CPU affinity: pin worker ith to cpu_affinity[ith % n_cpu_affinity]
         const int32_t * cpu_affinity;
         int32_t         n_cpu_affinity;
+
+        struct ggml_cplan_timing * timing;
+
+        // Private resident-MoE executor layout. Zero means ordinary graph
+        // work allocation. Populated by ggml_graph_plan() only for the
+        // resident CPU pipeline marker.
+        bool   moe_pipeline;
+        size_t moe_pipeline_meta_size;
+        size_t moe_pipeline_work_stride;
+        size_t moe_pipeline_input_offset;
+        size_t moe_pipeline_input_size;
+        size_t moe_pipeline_quant_offset;
+        size_t moe_pipeline_quant_stride;
+        size_t moe_pipeline_workers_offset;
+        enum ggml_type moe_pipeline_vec_type;
     };
 
     enum ggml_cgraph_eval_order {

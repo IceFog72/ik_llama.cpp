@@ -13,6 +13,12 @@ extern "C" GGML_API void ggml_backend_cuda_moe_histogram(ggml_backend_t backend,
         const ggml_tensor * ids, uint32_t * histogram, int experts);
 extern "C" GGML_API void ggml_backend_cuda_moe_profile(ggml_backend_t backend,
         uint32_t * histogram, int layers, int experts);
+// Set the backend-local residency policy used by CUDA dispatch. This is
+// separate from histogram ownership: the decode attention selector must know
+// that the new residency mode is active even when no histogram buffer has
+// been allocated yet.
+extern "C" GGML_API void ggml_backend_cuda_moe_set_resident_policy(
+        ggml_backend_t backend, int layers, int experts);
 extern "C" GGML_API bool ggml_backend_cuda_moe_route(ggml_backend_t backend,
         const ggml_tensor * ids, const int32_t * slots, ggml_tensor * mapped,
         const ggml_tensor * activation, int32_t * host_ids, float * host_activation, int experts);

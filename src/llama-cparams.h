@@ -58,6 +58,7 @@ struct llama_cparams {
     uint32_t moe_resident_ubatch = 0;
     bool moe_resident_ubatch_auto = false;
     bool moe_resident_zero_fill; // new profiler includes zero fills; false selects the old profiler
+    bool moe_resident_predict; // opt-in token-conditioned expert forecasting and prefetch
     bool moe_resident_grouping; // layout-grouped complete cache (default: false)
     bool mtp;
     int  worst_graph_tokens;
