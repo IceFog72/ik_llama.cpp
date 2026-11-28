@@ -2960,6 +2960,21 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
             continue;
         }
         int * node_backend_id = &tensor_backend_id(node);
+
+        // An in-place result still aliases its base tensor after split inputs are copied.
+        int * storage_backend_id = NULL;
+        if (node->view_src != NULL && node->op != GGML_OP_REDUCE && node->op != GGML_OP_FAKE_CPY) {
+            storage_backend_id = &tensor_backend_id(node->view_src);
+            if (*storage_backend_id != -1) {
+                if (*node_backend_id != *storage_backend_id) {
+                    GGML_ASSERT(ggml_backend_supports_op(sched->backends[*storage_backend_id], node));
+                    *node_backend_id = *storage_backend_id;
+                    SET_CAUSE(node, "3.vsrc");
+                }
+                continue;
+            }
+        }
+
         if (*node_backend_id == -1) {
             // unassigned node: find the backend with the most supported inputs
             int n_supported_best = -1;
@@ -3006,6 +3021,10 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
                     }
                 }
             }
+        }
+        if (storage_backend_id != NULL) {
+            // No producer or buffer assigned this leaf to a backend.
+            *storage_backend_id = *node_backend_id;
         }
     }
 
@@ -3201,6 +3220,15 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
                         }
                         GGML_ASSERT(n_inputs < GGML_SCHED_MAX_SPLIT_INPUTS);
                         split->inputs[n_inputs] = src;
+                        }
+                    } else if (((node->op == GGML_OP_MUL_MAT_ID && j == 0) || (node->op == GGML_OP_MOE_FUSED_UP_GATE && j < 2)) &&
+                               src->buffer && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                        // the copy holds only the experts selected in the split that made it
+                        int k = 0;
+                        while (k < split->n_inputs && split->inputs[k] != src) ++k;
+                        if (k == split->n_inputs) {
+                            GGML_ASSERT(split->n_inputs < GGML_SCHED_MAX_SPLIT_INPUTS);
+                            split->inputs[split->n_inputs++] = src;
                         }
                     }
                     node->src[j] = tensor_id_copy(src_id, cur_backend_id, sched->cur_copy);

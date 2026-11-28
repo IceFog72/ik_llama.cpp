@@ -270,6 +270,8 @@ struct llm_build_context {
 
     ggml_cgraph * build_bert();
 
+    ggml_cgraph * build_inkling2_loop();
+
     ggml_cgraph * build_bloom();
 
     ggml_cgraph * build_mpt();
@@ -298,6 +300,7 @@ struct llm_build_context {
     ggml_cgraph * build_qwen3next();
     ggml_cgraph * build_qwen4exp();
 
+    ggml_tensor * build_conv_window(ggml_cgraph * gf, ggml_tensor * past, ggml_tensor * x, int il, int channel_offset);
     ggml_tensor * build_lfm_shortconv(ggml_cgraph * gf, ggml_tensor * input, ggml_tensor * state_seq,
             uint32_t state_seq_id, bool reset_state, int il);
 
@@ -409,6 +412,17 @@ struct llm_build_context {
         ggml_tensor * weights,
         int64_t n_embd,
         int64_t n_stream);
+
+    // mHC weight+bias router: returns the branch input, post/comb go to build_mhc_post()
+    ggml_tensor * build_mhc_pre_weight_bias(
+        ggml_tensor * x,
+        ggml_tensor * w,
+        ggml_tensor * b,
+        int64_t n_stream,
+        int n_iters,
+        ggml_tensor ** post_out,
+        ggml_tensor ** comb_out,
+        float input_scale = 1.0f);
 
     ggml_tensor * build_mhc_pre_projection(
         ggml_tensor * x,
