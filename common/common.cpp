@@ -2138,6 +2138,51 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.extra_output_type = argv[i];
         return true;
     }
+    if (arg == "--loop-layers") {
+        CHECK_ARG
+        const std::string val = argv[i];
+        const auto colon = val.find(':');
+        const auto dash  = val.find('-');
+        if (colon == std::string::npos || dash == std::string::npos || dash >= colon) {
+            invalid_param = true;
+        } else {
+            try {
+                params.loop_start = std::stoi(val.substr(0, dash));
+                params.loop_end   = std::stoi(val.substr(dash + 1, colon - dash - 1));
+                params.n_loops    = std::stoi(val.substr(colon + 1));
+                if (params.loop_start < 0 || params.loop_end <= params.loop_start || params.n_loops < 1) {
+                    invalid_param = true;
+                }
+            } catch (...) {
+                invalid_param = true;
+            }
+        }
+        return true;
+    }
+    if (arg == "--loop-seam-merge") {
+        CHECK_ARG
+        try {
+            params.loop_seam_merge = std::stof(argv[i]);
+            if (!(params.loop_seam_merge >= 0.0f && params.loop_seam_merge <= 1.0f)) {
+                invalid_param = true;
+            }
+        } catch (...) {
+            invalid_param = true;
+        }
+        return true;
+    }
+    if (arg == "--loop-cd-omega") {
+        CHECK_ARG
+        try {
+            params.loop_cd_omega = std::stof(argv[i]);
+            if (!std::isfinite(params.loop_cd_omega)) {
+                invalid_param = true;
+            }
+        } catch (...) {
+            invalid_param = true;
+        }
+        return true;
+    }
     if (arg == "-ctkd" || arg == "--cache-type-k-draft") {
         params.speculative.cache_type_k = argv[++i];
         return true;
@@ -3746,6 +3791,9 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-ctv-first, --cache-type-v-first TYPE,N", "KV cache data type for the first N layers of V (default: %s,-1)", params.type_v_first.c_str() });
     options.push_back({ "*",           "-ctv-last,  --cache-type-v-last  TYPE,N", "KV cache data type for the last N layers of V  (default: %s,-1)", params.type_v_last.c_str() });
     options.push_back({ "*",           "-mtprot, --mtp-requantize-output-tensor type", "Use output requantized to type for MTP (default: %s)", params.extra_output_type.c_str() });
+    options.push_back({ "*",           "       --loop-layers START-END:COUNT", "qwen35moe: repeat physical layers [START, END) COUNT times (default: off)" });
+    options.push_back({ "*",           "       --loop-seam-merge ALPHA", "on non-final loop passes, replace layer END-1 with a seam layer: attention weights alpha*(START-1) + (1-alpha)*(END-1), MoE outputs blended the same way (0 = off, default: %.2f)", (double)params.loop_seam_merge });
+    options.push_back({ "*",           "       --loop-cd-omega FLOAT", "LoopCD-Hidden exit extrapolation weight when looping (default: %.2f)", (double)params.loop_cd_omega });
     options.push_back({ "*",           "-ctkd, --cache-type-k-draft TYPE", "KV cache data type for K for the draft model" });
     options.push_back({ "*",           "-ctvd, --cache-type-v-draft TYPE", "KV cache data type for V for the draft model" });
 
@@ -4891,6 +4939,11 @@ struct llama_model_params common_model_params_to_llama(const gpt_params & params
     mparams.dsa             = params.dsa;
     mparams.nvfp4_precision = params.nvfp4_precision;
     mparams.fp8_precision = params.fp8_precision;
+    mparams.loop_start      = params.loop_start;
+    mparams.loop_end        = params.loop_end;
+    mparams.n_loops         = params.n_loops;
+    mparams.loop_seam_merge = params.loop_seam_merge;
+    mparams.loop_cd_omega   = params.loop_cd_omega;
     mparams.flash_attn      = params.flash_attn;
     mparams.defer_experts   = params.defer_experts;
     mparams.defer_ple       = params.defer_ple;

@@ -673,48 +673,69 @@ static void expand_looped_layers(llama_model & model) {
     if (n_all <= n_phys || n_phys == 0) {
         return;
     }
-    GGML_ASSERT((uint32_t) hparams.n_layer == n_phys);
+    const uint32_t n_orig = (uint32_t) hparams.n_layer;
+    GGML_ASSERT(n_orig >= n_phys);
+    const uint32_t n_tail = n_orig - n_phys; // trailing MTP/NextN layers, if already created
+    const uint32_t n_new  = n_all + n_tail;
+    GGML_ASSERT(n_new <= LLAMA_MAX_LAYERS);
 
     // copy before resize: slots alias stored layers
-    const std::vector<llama_layer> phys_layers(model.layers.begin(), model.layers.begin() + n_phys);
+    const std::vector<llama_layer> orig_layers(model.layers.begin(), model.layers.begin() + n_orig);
     using layer_buft_t = decltype(model.buft_layer)::value_type;
-    std::vector<layer_buft_t> phys_buft;
+    std::vector<layer_buft_t> orig_buft;
     if (!model.buft_layer.empty()) {
-        phys_buft.assign(model.buft_layer.begin(), model.buft_layer.begin() + n_phys);
+        orig_buft.assign(model.buft_layer.begin(), model.buft_layer.begin() + n_orig);
     }
     const std::vector<int32_t> dev = model.default_layer_device;
 
-    model.layers.resize(n_all);
-    if (!phys_buft.empty()) {
-        model.buft_layer.resize(n_all);
+    // snapshot per-layer hparams before overwriting (mid-model loops remap il < n_phys too)
+    const auto orig_n_head      = hparams.n_head_arr;
+    const auto orig_n_head_kv   = hparams.n_head_kv_arr;
+    const auto orig_n_ff        = hparams.n_ff_arr;
+    const auto orig_n_exp_used  = hparams.n_expert_used_arr;
+    const auto orig_n_ff_exp    = hparams.n_ff_exp_arr;
+    const auto orig_swa         = hparams.swa_layers;
+    const auto orig_recurrent   = hparams.recurrent_layer_arr;
+    const auto orig_rope_dim    = hparams.rope_dim_per_layer;
+    const auto orig_rope_freq   = hparams.rope_freq_base_per_layer;
+
+    model.layers.resize(n_new);
+    if (!orig_buft.empty()) {
+        model.buft_layer.resize(n_new);
     }
     if (!dev.empty()) {
-        model.default_layer_device.resize(n_all + 1, dev.back());
+        model.default_layer_device.resize(n_new + 1, dev.back());
     }
+    auto copy_slot = [&](uint32_t dst, uint32_t src) {
+        model.layers[dst] = orig_layers[src];
+        if (!orig_buft.empty()) {
+            model.buft_layer[dst] = orig_buft[src];
+        }
+        if (!dev.empty()) {
+            model.default_layer_device[dst] = dev[src];
+        }
+        hparams.n_head_arr[dst]               = orig_n_head[src];
+        hparams.n_head_kv_arr[dst]            = orig_n_head_kv[src];
+        hparams.n_ff_arr[dst]                 = orig_n_ff[src];
+        hparams.n_expert_used_arr[dst]        = orig_n_exp_used[src];
+        hparams.n_ff_exp_arr[dst]             = orig_n_ff_exp[src];
+        hparams.swa_layers[dst]               = orig_swa[src];
+        hparams.recurrent_layer_arr[dst]      = orig_recurrent[src];
+        hparams.rope_dim_per_layer[dst]       = orig_rope_dim[src];
+        hparams.rope_freq_base_per_layer[dst] = orig_rope_freq[src];
+    };
     for (uint32_t il = 0; il < n_all; ++il) {
         const uint32_t ip = hparams.phys_layer(il);
         GGML_ASSERT(ip < n_phys);
-        model.layers[il] = phys_layers[ip];
-        if (!phys_buft.empty()) {
-            model.buft_layer[il] = phys_buft[ip];
-        }
-        if (!dev.empty()) {
-            model.default_layer_device[il] = dev[ip];
-        }
-        if (il >= n_phys) {
-            hparams.n_head_arr[il]               = hparams.n_head_arr[ip];
-            hparams.n_head_kv_arr[il]            = hparams.n_head_kv_arr[ip];
-            hparams.n_ff_arr[il]                 = hparams.n_ff_arr[ip];
-            hparams.swa_layers[il]               = hparams.swa_layers[ip];
-            hparams.recurrent_layer_arr[il]      = hparams.recurrent_layer_arr[ip];
-            hparams.rope_dim_per_layer[il]       = hparams.rope_dim_per_layer[ip];
-            hparams.rope_freq_base_per_layer[il] = hparams.rope_freq_base_per_layer[ip];
-        }
+        copy_slot(il, ip);
+    }
+    for (uint32_t t = 0; t < n_tail; ++t) {
+        copy_slot(n_all + t, n_phys + t);
     }
 
-    hparams.n_layer = n_all;
+    hparams.n_layer = n_new;
     if (hparams.n_layer_kv_from_start > 0) {
-        hparams.n_layer_kv_from_start = n_all;
+        hparams.n_layer_kv_from_start = (n_tail > 0 && !model.mtp) ? (int32_t) n_all : (int32_t) n_new;
     }
 }
 
@@ -2671,6 +2692,8 @@ bool create_tensors_helper::create_qwen35moe_tensors(const LLM_TN & tn) {
                     flags | llama_model_loader::TENSOR_NOT_REQUIRED);
         }
     }
+
+    expand_looped_layers(model);
 
     return use_mmap_buffer;
 }

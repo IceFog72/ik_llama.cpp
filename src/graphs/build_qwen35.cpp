@@ -38,6 +38,31 @@ ggml_cgraph * llm_build_context::build_qwen35moe() {
         float KQ_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
         const int n_transformer_layers = n_layer - hparams.nextn_predict_layers;
+        const bool is_looped    = hparams.n_loops >= 2 && hparams.loop_end > hparams.loop_start;
+        const bool use_loop_cd  = is_looped && hparams.loop_cd_omega != 0.0f;
+        const int loop_region   = is_looped ? (int) (hparams.loop_end - hparams.loop_start) : 0;
+        const int il_cd_prev    = use_loop_cd ? (int) hparams.loop_start + (int) (hparams.n_loops - 1) * loop_region - 1 : -1;
+        const int il_cd_last    = use_loop_cd ? (int) hparams.loop_start + (int) hparams.n_loops * loop_region - 1 : -1;
+        ggml_tensor * loop_cd_prev = nullptr;
+        // --loop-seam-merge: ends of passes 1..N-1, which hand back to the loop start.
+        const bool use_seam     = is_looped && hparams.loop_seam_merge > 0.0f;
+        const int il_seam_first = use_seam ? (int) hparams.loop_end - 1 : -1;
+        const int il_seam_last  = use_seam ? (int) hparams.loop_start + (int) (hparams.n_loops - 1) * loop_region - 1 : -2;
+
+        // Break cross-pass ggml_gallocr liveness on host-resident MoE expert weights
+        // so repeated passes reuse one GPU staging slot instead of pinning all passes at once.
+        auto alias_host_weight = [&](ggml_tensor * t) -> ggml_tensor * {
+            if (!t || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) return t;
+            ggml_tensor * a = ggml_view_tensor(ctx0, t);
+            a->op       = GGML_OP_NONE;
+            a->view_src = nullptr;
+            a->buffer   = t->buffer;
+            a->data     = t->data;
+            a->extra    = t->extra;
+            ggml_set_name(a, t->name);
+            return a;
+        };
+
         for (int il = 0; il < n_transformer_layers; ++il) {
 
             if (hparams.is_recurrent(il)) {
@@ -48,22 +73,49 @@ ggml_cgraph * llm_build_context::build_qwen35moe() {
                         KQ_mask, nullptr, nullptr, KQ_scale, 0.0f, 0, il, true, false, true, false, true);
             }
 
-            cur = llm_build_std_moe_ffn(ctx0, lctx, model.layers[il].ffn_norm, cur,
-                    model.layers[il].ffn_gate_inp,  nullptr,
-                    model.layers[il].ffn_up_exps,   nullptr,
-                    model.layers[il].ffn_gate_exps, nullptr,
-                    model.layers[il].ffn_down_exps, nullptr,
-                    nullptr,
-                    model.layers[il].ffn_up_shexp,    nullptr, // we don't have shared expert biases?
-                    model.layers[il].ffn_gate_shexp,  nullptr,
-                    model.layers[il].ffn_down_shexp,  nullptr,
-                    n_expert, n_expert_used,
-                    LLM_FFN_SILU, true, false, 0.0f,
-                    LLM_EXPERT_GATING_FUNC_SOFTMAX,
-                    LLM_FFN_SILU, cb, il, gf, true, model.layers[il].ffn_up_gate_exps, nullptr, model.layers[il].ffn_gate_inp_shexp);
+            const bool is_repeat_pass = is_looped &&
+                    il >= (int) hparams.loop_end &&
+                    il < (int) hparams.loop_start + (int) hparams.n_loops * loop_region;
+            // MoE FFN of physical layer `src` at logical position il. Host
+            // expert banks get per-use aliases when the layer already ran.
+            auto build_moe = [&](const llama_layer & src, ggml_tensor * x, bool alias) {
+                auto w = [&](ggml_tensor * t) { return alias ? alias_host_weight(t) : t; };
+                return llm_build_std_moe_ffn(ctx0, lctx, src.ffn_norm, x,
+                        src.ffn_gate_inp,  nullptr,
+                        w(src.ffn_up_exps),   nullptr,
+                        w(src.ffn_gate_exps), nullptr,
+                        w(src.ffn_down_exps), nullptr,
+                        nullptr,
+                        src.ffn_up_shexp,    nullptr, // we don't have shared expert biases?
+                        src.ffn_gate_shexp,  nullptr,
+                        src.ffn_down_shexp,  nullptr,
+                        n_expert, n_expert_used,
+                        LLM_FFN_SILU, true, false, 0.0f,
+                        LLM_EXPERT_GATING_FUNC_SOFTMAX,
+                        LLM_FFN_SILU, cb, il, gf, true, w(src.ffn_up_gate_exps), nullptr, src.ffn_gate_inp_shexp);
+            };
+            ggml_tensor * ffn_inp = cur;
+            cur = build_moe(model.layers[il], ffn_inp, is_repeat_pass);
+            if (use_seam && il >= il_seam_first && il <= il_seam_last && (il - il_seam_first) % loop_region == 0) {
+                // Seam layer: both MoE blocks read the same input; outputs
+                // include the residual, so this blends only the FFN updates.
+                ggml_tensor * pre = build_moe(model.layers[hparams.loop_start - 1], ffn_inp, true);
+                cur = ggml_add(ctx0, ggml_scale(ctx0, cur, 1.0f - hparams.loop_seam_merge),
+                                     ggml_scale(ctx0, pre, hparams.loop_seam_merge));
+                cb(cur, "loop_seam_ffn_out", il);
+            }
 
             cur = lctx.cvec.apply_to(ctx0, cur, il);
             cb(cur, "l_out", il);
+
+            if (use_loop_cd) {
+                if (il == il_cd_prev) {
+                    loop_cd_prev = cur;
+                } else if (il == il_cd_last && loop_cd_prev != nullptr) {
+                    cur = ggml_add(ctx0, cur, ggml_scale(ctx0, ggml_sub(ctx0, cur, loop_cd_prev), hparams.loop_cd_omega));
+                    cb(cur, "loop_cd_out", il);
+                }
+            }
 
             inpL = cur;
         }

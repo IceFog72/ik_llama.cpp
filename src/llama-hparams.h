@@ -35,6 +35,8 @@ struct llama_hparams {
     uint32_t n_loops = 1;               // number of times the physical layers are repeated
     uint32_t loop_start = 0;
     uint32_t loop_end = 0;
+    float    loop_cd_omega = 0.0f;
+    float    loop_seam_merge = 0.0f;    // non-final pass ends use a START-1/END-1 merged layer
     uint32_t loop_gate_rank = 0;
     bool     loop_varying = false;
     bool     loop_tail_sparse = false;  // tail layers keep their unrolled index in the file

@@ -464,6 +464,13 @@ extern "C" {
         enum llama_nvfp4_precision nvfp4_precision;
         enum llama_fp8_precision fp8_precision;
 
+        // runtime layer looping (qwen35moe): repeat physical layers [loop_start, loop_end) n_loops times
+        int32_t loop_start;
+        int32_t loop_end;
+        int32_t n_loops;
+        float   loop_cd_omega;
+        float   loop_seam_merge; // 0 = off; weight of layer loop_start-1 in the seam layer
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;    // only load the vocabulary, no weights
         bool use_mmap;      // use mmap if possible
