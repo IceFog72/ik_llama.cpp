@@ -750,14 +750,14 @@ static std::vector<ggml_backend_event_t> resident_ring_service(
     return waits;
 }
 
-// Upload up to N predicted, non-resident experts of the next layer from pinned
+// Upload up to N predicted, non-resident experts of the next FFN task from pinned
 // host weights. Runs on its own stream during this layer's CPU work.
 static void resident_ring_prefetch(ggml_backend_sched_t sched, const ggml_backend_sched_moe_ffn::task & t,
         ggml_backend_t gpu, const int32_t * forecast, int count) {
     auto & f = *sched->moe_ffn;
-    const int next = t.layer + 1;
-    if (f.rings.empty() || next >= int(f.tasks.size()) || !f.tasks[next] || !f.live_task(*f.tasks[next])) return;
-    const auto & nt = *f.tasks[next];
+    if (f.rings.empty() || !t.next) return;
+    const auto & nt = *t.next;
+    const int next = nt.layer;
     for (auto * bank : nt.banks) if (bank && !ggml_moe_resident_bank_pinned(bank)) { ++f.ring_skipped; return; }
     auto & g = f.groups[nt.group];
     auto & ring = f.rings[nt.group];

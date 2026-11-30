@@ -1046,7 +1046,7 @@ static void test_complete_ffn(bool combined, bool fail_cache, bool mixed_quant =
             if (prefetch != prefetch_banks::disabled && layer + 1 < layers) {
                 auto * pred = ggml_cont(ctx, graph_ids);
                 pred->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = GGML_MOE_RESIDENT_PREGATE;
-                pred->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] = layer;
+                pred->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] = layer + 1; // predicted layer
                 ggml_backend_sched_set_tensor_backend(sched, pred, cuda);
                 ggml_set_output(pred);
                 ggml_build_forward_expand(graph, pred);

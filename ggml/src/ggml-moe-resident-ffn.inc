@@ -57,24 +57,32 @@ auto note = [sched](int why) { ++sched->moe_ffn_reject_n[why]; };
     }
     std::unordered_map<const ggml_tensor *, int> uses;
     const bool new_policy = sched->moe_resident_zero_fill && sched->moe_resident_n_expert_used <= 1024;
-    std::set<int> repeated_layers;
     std::set<int> seen_layers;
+    size_t n_repeats = 0;
     for (int i = 0; i < graph->n_nodes; ++i)
         for (auto * src : graph->nodes[i]->src) if (src) ++uses[src];
-    // Opt-in next-layer forecasts, keyed by the layer that produces them.
-    std::unordered_map<int, ggml_tensor *> pregates;
-    if (new_policy && sched->moe_resident_prefetch > 0) {
-        for (int i = 0; i < graph->n_nodes; ++i) {
-            auto * node = graph->nodes[i];
-            if (node->op == GGML_OP_CONT && node->type == GGML_TYPE_I32 && ggml_is_contiguous(node) &&
-                    node->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] == GGML_MOE_RESIDENT_PREGATE) {
-                pregates[node->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2]] = node;
-            }
-        }
-    }
+    // Opt-in forecasts name the physical layer they predict. Builders expand
+    // one either just before or just after its producer FFN, so it lies between
+    // the producer's predecessor FFN and its successor FFN. Matched below.
+    struct graph_pregate { int index; ggml_tensor * node; };
+    struct graph_task { ggml_backend_sched_moe_ffn::task * task; int prev_up, up; };
+    std::vector<graph_pregate> pregates;
+    std::vector<graph_task> order;
+    const bool want_pregates = new_policy && sched->moe_resident_prefetch > 0;
+    ggml_backend_sched_moe_ffn::task * prev = nullptr;
+    int prev_up = -1;
     for (int i = 0; i + 1 < graph->n_nodes; ++i) {
         auto * up = graph->nodes[i], * down = graph->nodes[i + 1];
+        if (want_pregates && up->op == GGML_OP_CONT && up->type == GGML_TYPE_I32 && ggml_is_contiguous(up) &&
+                up->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] == GGML_MOE_RESIDENT_PREGATE) {
+            pregates.push_back({i, up});
+            continue;
+        }
         if (up->op != GGML_OP_MOE_FUSED_UP_GATE) continue;
+        // A rejected FFN breaks the prefetch chain: its successor is not "next".
+        auto * const predecessor = prev;
+        const int predecessor_up = prev_up;
+        prev = nullptr; prev_up = i;
         if (new_policy && up->src[0] && up->src[3] &&
                 up->src[3]->type == GGML_TYPE_I32 && ggml_is_contiguous(up->src[3])) {
             int observed_layer = -1;
@@ -169,10 +177,21 @@ auto note = [sched](int why) { ++sched->moe_ffn_reject_n[why]; };
         }
         auto & f = *sched->moe_ffn;
         f.new_policy = new_policy;
-        if (repeated_layers.count(layer)) { note(sched->MOE_FFN_R_REPEATED); continue; }
-        if (!seen_layers.insert(layer).second) {
-            f.graph_tasks.erase(f.tasks[layer]->up); f.graph_tasks.erase(f.tasks[layer]->down);
-            repeated_layers.insert(layer); note(sched->MOE_FFN_R_REPEATED); continue;
+        // Looped layers run the same physical banks again, possibly through
+        // per-pass alias headers. Repeats must match the first occurrence byte
+        // for byte; they then use its banks so cache keys and slots are shared.
+        const bool repeat = seen_layers.count(layer) != 0;
+        if (repeat) {
+            const auto & canon = *f.tasks[layer];
+            bool same = true;
+            for (int b = 0; b < 3; ++b) {
+                const auto * a = banks[b], * c = canon.banks[b];
+                same = same && (a == nullptr) == (c == nullptr) &&
+                        (!a || (a->data == c->data && a->type == c->type && a->nb[2] == c->nb[2] &&
+                                a->ne[0] == c->ne[0] && a->ne[1] == c->ne[1]));
+            }
+            if (!same) { note(sched->MOE_FFN_R_REPEATED); continue; }
+            for (int b = 0; b < 3; ++b) banks[b] = canon.banks[b];
         }
         ggml_backend_sched_moe_ffn::group layout;
         for (int b = 0; b < 3; ++b) {
@@ -229,13 +248,22 @@ auto note = [sched](int why) { ++sched->moe_ffn_reject_n[why]; };
             }
         }
         if (!ggml_backend_sched_moe_ffn_scratch(sched, up, down)) { note(sched->MOE_FFN_R_SCRATCH); continue; }
-        if (size_t(layer) >= f.tasks.size()) f.tasks.resize(size_t(layer) + 1);
-        if (!f.tasks[layer]) f.tasks[layer] = std::make_unique<ggml_backend_sched_moe_ffn::task>();
-        auto & t = *f.tasks[layer];
+        ggml_backend_sched_moe_ffn::task * slot_task = nullptr;
+        if (repeat) {
+            if (n_repeats == f.repeats.size()) f.repeats.push_back(std::make_unique<ggml_backend_sched_moe_ffn::task>());
+            slot_task = f.repeats[n_repeats++].get();
+        } else {
+            if (size_t(layer) >= f.tasks.size()) f.tasks.resize(size_t(layer) + 1);
+            if (!f.tasks[layer]) f.tasks[layer] = std::make_unique<ggml_backend_sched_moe_ffn::task>();
+            slot_task = f.tasks[layer].get();
+        }
+        auto & t = *slot_task;
         t.layer = layer; t.group = group; t.up = up; t.down = down;
-        t.join = nullptr; t.allow_defer = false;
-        const auto pregate = pregates.find(layer);
-        t.pregate = pregate != pregates.end() && pregate->second->ne[1] == act->ne[2] ? pregate->second : nullptr;
+        t.join = nullptr; t.allow_defer = false; t.next = nullptr; t.pregate = nullptr;
+        if (predecessor) predecessor->next = &t;
+        prev = &t;
+        order.push_back({&t, predecessor_up, i});
+        seen_layers.insert(layer);
         if (new_policy && down->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] == GGML_MOE_RESIDENT_DEFERRED_DOWN) {
             for (int j = i + 2; j < graph->n_nodes; ++j) {
                 auto * consumer = graph->nodes[j];
@@ -253,14 +281,20 @@ auto note = [sched](int why) { ++sched->moe_ffn_reject_n[why]; };
     // buffers here for other API callers and graphs rebuilt after a transition.
     if (sched->moe_ffn && new_policy && sched->moe_resident_prefetch > 0) {
         auto & f = *sched->moe_ffn;
-        for (auto & task : f.tasks) {
-            if (!task || !f.live_task(*task)) continue;
-            const size_t next = size_t(task->layer + 1);
-            if (next >= f.tasks.size() || !f.tasks[next] || !f.live_task(*f.tasks[next])) {
-                task->pregate = nullptr;
-                continue;
+        for (size_t k = 0; k + 1 < order.size(); ++k) {
+            auto * task = order[k].task;
+            if (task->next != order[k + 1].task) continue;
+            const auto & nt = *task->next;
+            // Two forecasts share a target only in a one-layer loop. Earliest
+            // wins, which is this task's own forecast in llama's builder order.
+            for (const auto & p : pregates) {
+                if (p.index <= order[k].prev_up || p.index >= order[k + 1].up) continue;
+                if (p.node->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] != nt.layer ||
+                        p.node->ne[1] != task->up->src[2]->ne[2]) continue;
+                task->pregate = p.node;
+                break;
             }
-            const auto & nt = *f.tasks[next];
+            if (!task->pregate) continue;
             if (ggml_moe_resident_prefetch_supported(nt.banks[0], nt.banks[1], nt.banks[2])) continue;
             task->pregate = nullptr;
             ++f.ring_skipped;

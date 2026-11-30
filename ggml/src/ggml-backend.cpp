@@ -1395,6 +1395,7 @@ struct ggml_backend_sched_moe_ffn {
         ggml_tensor * up = nullptr, * down = nullptr;
         ggml_tensor * join = nullptr;
         ggml_tensor * pregate = nullptr; // next-layer forecast IDs (opt-in prefetch), never a math input
+        task * next = nullptr; // following FFN task in graph order; target of pregate/ring prefetch
         // Device join: after computing, the CPU worker copies these host_down rows
         // to pack_dst (pinned), then stores gate_value. 0 = host join.
         std::vector<int> pack_rows;
@@ -1429,7 +1430,11 @@ struct ggml_backend_sched_moe_ffn {
         std::vector<std::vector<sample>> misses;
         uint64_t visits = 0;
     };
+    // tasks[layer] owns the physical layer: cache key, group, canonical banks.
+    // repeats holds later graph occurrences of a looped layer. They reuse the
+    // canonical banks, so every pass hits the same (layer, expert) slots.
     std::vector<std::unique_ptr<task>> tasks;
+    std::vector<std::unique_ptr<task>> repeats;
     std::unordered_map<const ggml_tensor *, task *> graph_tasks;
     struct invocation {
         task * owner = nullptr; // non-null until CPU result publication completes
@@ -2323,7 +2328,7 @@ struct ggml_backend_sched {
            MOE_FFN_R_BANK_WIDTH,   // bank ne[2] != n_expert or ne[3] != 1
            MOE_FFN_R_BANK_LAYER_ID,// layer id unparseable, or banks disagree
            MOE_FFN_R_UNSUPPORTED,  // backend does not support the op
-           MOE_FFN_R_REPEATED,     // same layer seen twice in one graph
+           MOE_FFN_R_REPEATED,     // repeated layer whose banks differ from its first occurrence
            MOE_FFN_R_SCRATCH,      // pinned scratch buffers could not be allocated
            MOE_FFN_R_COUNT };
     uint64_t moe_ffn_reject_n[MOE_FFN_R_COUNT] = {};

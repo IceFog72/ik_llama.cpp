@@ -2589,7 +2589,10 @@ llm_expert_gating_func_type   gating_op,
         if (lctx.cparams.moe_resident_prefetch > 0 && input->type == GGML_TYPE_F32 &&
                 input->ne[1] >= 1 && input->ne[1] <= 4 && il >= 0 &&
                 ffn_norm == lctx.model.layers[il].ffn_norm && !ffn_norm->extra) {
-            const int n_target = int(lctx.model.hparams.n_layer) - int(lctx.model.hparams.nextn_predict_layers);
+            const auto & hp = lctx.model.hparams;
+            const int n_target = int(hp.n_layer) - int(hp.nextn_predict_layers);
+            // Logical layer il + 1 follows a loop seam when looping; tag the
+            // forecast with the physical layer whose experts it predicts.
             const auto * next = il + 1 < n_target ? &lctx.model.layers[il + 1] : nullptr;
             if (next && ggml_moe_resident_prefetch_supported(
                         next->ffn_up_gate_exps ? next->ffn_up_gate_exps : next->ffn_up_exps,
@@ -2597,10 +2600,10 @@ llm_expert_gating_func_type   gating_op,
                     next->ffn_gate_inp && !next->ffn_gate_inp->extra && next->ffn_norm && !next->ffn_norm->extra &&
                     next->ffn_gate_inp->ne[0] == input->ne[0] && next->ffn_gate_inp->ne[1] == n_expert &&
                     next->ffn_norm->ne[0] == input->ne[0]) {
-                auto * x = ggml_mul(ctx, ggml_rms_norm(ctx, input, lctx.model.hparams.f_norm_rms_eps), next->ffn_norm);
+                auto * x = ggml_mul(ctx, ggml_rms_norm(ctx, input, hp.f_norm_rms_eps), next->ffn_norm);
                 auto * pred = ggml_cont(ctx, ggml_top_k(ctx, ggml_mul_mat(ctx, next->ffn_gate_inp, x), n_expert_used));
                 pred->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = GGML_MOE_RESIDENT_PREGATE;
-                pred->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] = il;
+                pred->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] = (int32_t) hp.phys_layer((uint32_t) (il + 1));
                 ggml_set_output(pred);
                 cb(pred, "ffn_moe_pregate", il);
                 ggml_build_forward_expand(graph, pred);
