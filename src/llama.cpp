@@ -5878,82 +5878,6 @@ static bool llm_load_tensors(
 }
 
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
-// Training-free loop seam (--loop-seam-merge): on non-final passes the last
-// loop layer hands back to the loop start instead of the exit, so its
-// attention is replaced by alpha * layer(START-1) + (1 - alpha) * layer(END-1).
-// Layer START-1 is what the loop start was trained to read from. Only
-// attention is weight-merged. Routed experts do not correspond across layers,
-// so the graph blends the two MoE outputs instead (build_qwen35moe).
-static void llama_loop_seam_merge(llama_model & model) {
-    auto & hp = model.hparams;
-    const float alpha = hp.loop_seam_merge;
-    const int pre = (int) hp.loop_start - 1, end = (int) hp.loop_end - 1;
-    const auto & lp = model.layers[pre];
-    const auto & le = model.layers[end];
-    if (hp.is_recurrent(pre) || hp.is_recurrent(end) || !lp.wq || !le.wq) {
-        throw std::runtime_error(format("--loop-seam-merge needs full-attention layers at %d and %d; use a span aligned to the attention cadence", pre, end));
-    }
-    ggml_tensor * llama_layer::* fields[] = {
-        &llama_layer::attn_norm, &llama_layer::wq, &llama_layer::wk, &llama_layer::wv,
-        &llama_layer::wo, &llama_layer::attn_q_norm, &llama_layer::attn_k_norm,
-    };
-    constexpr int n_fields = int(sizeof(fields) / sizeof(fields[0]));
-    ggml_init_params ip = { ggml_tensor_overhead() * n_fields, nullptr, true };
-    ggml_context * ctx = ggml_init(ip);
-    if (!ctx) throw std::runtime_error("--loop-seam-merge: context allocation failed");
-    model.ctxs.push_back(ctx);
-    ggml_tensor * merged[n_fields] = {};
-    std::vector<uint8_t> raw0, raw1, out;
-    std::vector<float> f0, f1;
-    for (int i = 0; i < n_fields; ++i) {
-        ggml_tensor * a = lp.*fields[i], * b = le.*fields[i];
-        if (!a || !b || a->type != b->type || !ggml_are_same_shape(a, b) || a->extra || b->extra ||
-                !a->buffer || !b->buffer || !ggml_is_contiguous(a) || !ggml_is_contiguous(b)) {
-            throw std::runtime_error(format("--loop-seam-merge: cannot merge %s with %s",
-                    a ? a->name : "(null)", b ? b->name : "(null)"));
-        }
-        const int64_t n = ggml_nelements(b), rows = ggml_nrows(b), per_row = b->ne[0];
-        raw0.resize(ggml_nbytes(a)); raw1.resize(ggml_nbytes(b));
-        ggml_backend_tensor_get(a, raw0.data(), 0, raw0.size());
-        ggml_backend_tensor_get(b, raw1.data(), 0, raw1.size());
-        f0.resize(n); f1.resize(n);
-        if (b->type == GGML_TYPE_F32) {
-            memcpy(f0.data(), raw0.data(), n * sizeof(float));
-            memcpy(f1.data(), raw1.data(), n * sizeof(float));
-        } else {
-            const auto traits = ggml_internal_get_type_traits(b->type);
-            if (!traits.to_float) throw std::runtime_error(format("--loop-seam-merge: no dequantizer for %s", ggml_type_name(b->type)));
-            traits.to_float(raw0.data(), f0.data(), n);
-            traits.to_float(raw1.data(), f1.data(), n);
-        }
-        for (int64_t j = 0; j < n; ++j) f1[j] = alpha * f0[j] + (1.0f - alpha) * f1[j];
-        out.resize(ggml_nbytes(b));
-        if (b->type == GGML_TYPE_F32) {
-            memcpy(out.data(), f1.data(), out.size());
-        } else if (ggml_quantize_requires_imatrix(b->type) ||
-                ggml_quantize_chunk(b->type, f1.data(), out.data(), 0, rows, per_row, nullptr, nullptr) != out.size()) {
-            throw std::runtime_error(format("--loop-seam-merge: cannot requantize %s as %s", b->name, ggml_type_name(b->type)));
-        }
-        ggml_tensor * m = ggml_dup_tensor(ctx, b);
-        ggml_format_name(m, "seam.%s", b->name);
-        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(b->buffer), ggml_nbytes(b));
-        if (!buf) throw std::runtime_error(format("--loop-seam-merge: allocation failed for %s", m->name));
-        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        model.bufs.push_back(buf);
-        ggml_backend_tensor_alloc(buf, m, ggml_backend_buffer_get_base(buf));
-        ggml_backend_tensor_set(m, out.data(), 0, out.size());
-        merged[i] = m;
-    }
-    const uint32_t region = hp.loop_end - hp.loop_start;
-    int seams = 0;
-    for (uint32_t p = 0; p + 1 < hp.n_loops; ++p, ++seams) {
-        auto & layer = model.layers[hp.loop_start + (p + 1) * region - 1];
-        for (int i = 0; i < n_fields; ++i) layer.*fields[i] = merged[i];
-    }
-    LLAMA_LOG_INFO("%s: seam layer = %.2f * blk.%d + %.2f * blk.%d attention, MoE outputs blended, used at %d pass end(s)\n",
-            __func__, alpha, pre, 1.0f - alpha, end, seams);
-}
-
 static int llama_model_load(const std::string & fname, llama_model & model, llama_model_params & params) {
     try {
         llama_model_loader ml(fname, params.ncmoe, params.use_mmap, params.check_tensors,
@@ -5980,8 +5904,14 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
         } catch(const std::exception & e) {
             throw std::runtime_error("error loading model hyperparameters: " + std::string(e.what()));
         }
-        if (params.loop_seam_merge > 0.0f && params.n_loops < 2) {
-            throw std::runtime_error("--loop-seam-merge requires --loop-layers with COUNT >= 2");
+        if (!(params.loop_anchor >= 0.0f && params.loop_anchor <= 1.0f)) {
+            throw std::runtime_error("--loop-anchor must be in [0, 1]");
+        }
+        if (!(params.loop_delta_scale > 0.0f && std::isfinite(params.loop_delta_scale))) {
+            throw std::runtime_error("--loop-delta-scale must be a finite positive number");
+        }
+        if ((params.loop_anchor > 0.0f || params.loop_delta_scale != 1.0f || params.loop_cd_omega != 0.0f) && params.n_loops < 2) {
+            throw std::runtime_error("--loop-anchor, --loop-delta-scale, and --loop-cd-omega require --loop-layers with COUNT >= 2");
         }
         if (params.n_loops > 1) {
             if (model.arch != LLM_ARCH_QWEN35MOE) {
@@ -6010,13 +5940,14 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             hp.loop_end             = (uint32_t) params.loop_end;
             hp.n_loops              = (uint32_t) params.n_loops;
             hp.loop_cd_omega        = params.loop_cd_omega;
-            hp.loop_seam_merge      = params.loop_seam_merge;
+            hp.loop_anchor          = params.loop_anchor;
+            hp.loop_delta_scale     = params.loop_delta_scale;
             hp.n_layer_phys         = n_main;
             hp.n_layer_all          = (uint32_t) total_main;
             hp.skip_loop_final_norm = true;
             hp.loop_tail_sparse     = false;
-            LLAMA_LOG_INFO("%s: qwen35moe runtime loop: physical [%u, %u) x %u -> %u logical main layers (+%u MTP), LoopCD omega=%.3f\n",
-                    __func__, hp.loop_start, hp.loop_end, hp.n_loops, hp.n_layer_all, nextn, hp.loop_cd_omega);
+            LLAMA_LOG_INFO("%s: qwen35moe runtime loop: physical [%u, %u) x %u -> %u logical main layers (+%u MTP), anchor=%.3f, delta_scale=%.3f, LoopCD omega=%.3f\n",
+                    __func__, hp.loop_start, hp.loop_end, hp.n_loops, hp.n_layer_all, nextn, hp.loop_anchor, hp.loop_delta_scale, hp.loop_cd_omega);
         }
         if (model.arch == LLM_ARCH_OPENPANGU) {
             std::string error_msg;
@@ -6076,10 +6007,6 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             params.progress_callback, params.progress_callback_user_data
         )) {
             return -2;
-        }
-
-        if (model.hparams.loop_seam_merge > 0.0f) {
-            llama_loop_seam_merge(model);
         }
 
         const enum llama_mtp_package mtp_package = llama_model_mtp_package(&model);
@@ -9653,7 +9580,8 @@ struct llama_model_params llama_model_default_params() {
         /*.loop_end                    =*/ 0,
         /*.n_loops                     =*/ 1,
         /*.loop_cd_omega               =*/ 0.0f,
-        /*.loop_seam_merge             =*/ 0.0f,
+        /*.loop_anchor                 =*/ 0.0f,
+        /*.loop_delta_scale            =*/ 1.0f,
         /*.vocab_only                  =*/ false,
         /*.use_mmap                    =*/ true,
         /*.use_mlock                   =*/ false,

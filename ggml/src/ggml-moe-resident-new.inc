@@ -577,14 +577,18 @@ static resident_admission resident_promote(ggml_backend_sched_t sched, ggml_back
     return resident_admission::submitted;
 }
 
-static void resident_prefetch_prediction(ggml_backend_sched_t sched, ggml_backend_t gpu, int completed_layer = -1,
+static void resident_prefetch_prediction(ggml_backend_sched_t sched, ggml_backend_t gpu, int completed_step = -1,
         const ggml_backend_sched_moe_ffn::task * active = nullptr,
         const std::vector<bool> * active_slots = nullptr, int64_t cpu_started = 0) {
     auto & f = *sched->moe_ffn;
-    // Forecast protection expires when the actual route takes over; an active
-    // invocation supplies its own slot protection until its reader fence.
+    const auto expired = [&](int layer) {
+        return completed_step >= 0 &&
+                (layer < 0 || size_t(layer) >= f.layer_last_step.size() || f.layer_last_step[layer] <= completed_step);
+    };
+    // Forecast protection expires once a physical layer has no remaining step in
+    // this graph; an active invocation protects its own slots until its fence.
     // Upload-queue consumption must not erase the independent accuracy plan.
-    for (const auto & c : f.forecasts) if (c.layer <= completed_layer) {
+    for (const auto & c : f.forecasts) if (expired(c.layer)) {
         const size_t i = size_t(c.layer) * sched->moe_resident_n_expert + c.expert;
         if (i < f.forecast_probability.size()) f.forecast_probability[i] = 0;
     }
@@ -592,7 +596,7 @@ static void resident_prefetch_prediction(ggml_backend_sched_t sched, ggml_backen
     int attempts = 0;
     for (auto it = f.forecast_queue.begin(); it != f.forecast_queue.end();) {
         const auto c = *it;
-        if (c.layer <= completed_layer || size_t(c.layer) >= f.tasks.size() || !f.tasks[c.layer] ||
+        if (expired(c.layer) || size_t(c.layer) >= f.tasks.size() || !f.tasks[c.layer] ||
                 !f.live_task(*f.tasks[c.layer])) { it = f.forecast_queue.erase(it); continue; }
         auto & t = *f.tasks[c.layer];
         auto & g = f.groups[t.group];
@@ -739,8 +743,9 @@ static std::vector<ggml_backend_event_t> resident_ring_service(
             if (!r.installed && r.ready) {
                 if (!ggml_backend_cuda_moe_event_ready(r.ready)) { waits.push_back(r.ready); ++f.ring_late; }
                 r.installed = true; ++f.ring_installed; f.mapping_dirty = true;
+                continue;
             }
-            continue;
+            if (!r.installed) continue;
         }
         if (r.installed && r.used) resident_ring_promote(sched, gi, i, gpu);
         else ++f.ring_unused;
@@ -922,7 +927,7 @@ static ggml_status resident_finish_ffn(ggml_backend_sched_t sched) {
     f.ring_fence_ready = false; // a publication fence covers only its own layer
     const int64_t admission_started = ggml_time_us();
     if (cache) {
-        if (!call.forecast) resident_prefetch_prediction(sched, gpu, t.layer);
+        if (!call.forecast) resident_prefetch_prediction(sched, gpu, t.step);
         resident_promote(sched, t, missing, protected_slots, gpu);
     }
     f.admission_us += ggml_time_us() - admission_started;
@@ -1225,7 +1230,7 @@ static ggml_status ggml_backend_sched_moe_new_compute(ggml_backend_sched_t sched
         f.prediction_experts.clear();
         for (int r = 0; r < ranks; ++r) for (int j = 0; j < rows; ++j) f.prediction_experts.push_back(predicted[j * ranks + r]);
     } else if (cpu_work && cache) {
-        resident_prefetch_prediction(sched, gpu, t.layer, &t, &protected_slots, cpu_started);
+        resident_prefetch_prediction(sched, gpu, t.step, &t, &protected_slots, cpu_started);
     }
     auto & call = f.in_flight;
     call.owner = &t; call.gpu = gpu; call.tokens = tokens; call.k = k;

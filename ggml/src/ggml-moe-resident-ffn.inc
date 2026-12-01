@@ -43,6 +43,7 @@ static void ggml_backend_sched_moe_ffn_scan(ggml_backend_sched_t sched, const gg
         sched->moe_ffn->wait_io();
         sched->moe_ffn->graph_tasks.clear();
         sched->moe_ffn->observations.clear();
+        sched->moe_ffn->layer_last_step.clear();
     }
 auto note = [sched](int why) { ++sched->moe_ffn_reject_n[why]; };
 
@@ -258,8 +259,10 @@ auto note = [sched](int why) { ++sched->moe_ffn_reject_n[why]; };
             slot_task = f.tasks[layer].get();
         }
         auto & t = *slot_task;
-        t.layer = layer; t.group = group; t.up = up; t.down = down;
+        t.layer = layer; t.step = int(order.size()); t.group = group; t.up = up; t.down = down;
         t.join = nullptr; t.allow_defer = false; t.next = nullptr; t.pregate = nullptr;
+        if (size_t(layer) >= f.layer_last_step.size()) f.layer_last_step.resize(size_t(layer) + 1, -1);
+        f.layer_last_step[layer] = t.step;
         if (predecessor) predecessor->next = &t;
         prev = &t;
         order.push_back({&t, predecessor_up, i});

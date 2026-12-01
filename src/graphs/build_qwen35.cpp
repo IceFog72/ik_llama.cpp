@@ -38,16 +38,18 @@ ggml_cgraph * llm_build_context::build_qwen35moe() {
         float KQ_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
         const int n_transformer_layers = n_layer - hparams.nextn_predict_layers;
-        const bool is_looped    = hparams.n_loops >= 2 && hparams.loop_end > hparams.loop_start;
-        const bool use_loop_cd  = is_looped && hparams.loop_cd_omega != 0.0f;
-        const int loop_region   = is_looped ? (int) (hparams.loop_end - hparams.loop_start) : 0;
-        const int il_cd_prev    = use_loop_cd ? (int) hparams.loop_start + (int) (hparams.n_loops - 1) * loop_region - 1 : -1;
-        const int il_cd_last    = use_loop_cd ? (int) hparams.loop_start + (int) hparams.n_loops * loop_region - 1 : -1;
+        const bool is_looped     = hparams.n_loops >= 2 && hparams.loop_end > hparams.loop_start;
+        const bool use_loop_cd   = is_looped && hparams.loop_cd_omega != 0.0f;
+        const int loop_region    = is_looped ? (int) (hparams.loop_end - hparams.loop_start) : 0;
+        const int loop_total_end = is_looped ? (int) hparams.loop_start + (int) hparams.n_loops * loop_region : -1;
+        const int il_cd_prev     = use_loop_cd ? (int) hparams.loop_start + (int) (hparams.n_loops - 1) * loop_region - 1 : -1;
+        const int il_cd_last     = use_loop_cd ? loop_total_end - 1 : -1;
         ggml_tensor * loop_cd_prev = nullptr;
-        // --loop-seam-merge: ends of passes 1..N-1, which hand back to the loop start.
-        const bool use_seam     = is_looped && hparams.loop_seam_merge > 0.0f;
-        const int il_seam_first = use_seam ? (int) hparams.loop_end - 1 : -1;
-        const int il_seam_last  = use_seam ? (int) hparams.loop_start + (int) (hparams.n_loops - 1) * loop_region - 1 : -2;
+        const bool use_anchor    = is_looped && hparams.loop_anchor > 0.0f;
+        const int il_seam_first  = use_anchor ? (int) hparams.loop_end - 1 : -1;
+        const int il_seam_last   = use_anchor ? (int) hparams.loop_start + (int) (hparams.n_loops - 1) * loop_region - 1 : -2;
+        ggml_tensor * loop_anchor_in = nullptr;
+        const bool use_delta_scale = is_looped && hparams.loop_delta_scale != 1.0f;
 
         // Break cross-pass ggml_gallocr liveness on host-resident MoE expert weights
         // so repeated passes reuse one GPU staging slot instead of pinning all passes at once.
@@ -64,6 +66,9 @@ ggml_cgraph * llm_build_context::build_qwen35moe() {
         };
 
         for (int il = 0; il < n_transformer_layers; ++il) {
+            if (use_anchor && il == (int) hparams.loop_start) {
+                loop_anchor_in = inpL;
+            }
 
             if (hparams.is_recurrent(il)) {
                 cur = delta.build_layer_attn_linear(ctx0, gf, inpL, il == n_transformer_layers - 1 && !lctx.cparams.mtp ? inp_out_ids : nullptr, il, cb);
@@ -75,37 +80,27 @@ ggml_cgraph * llm_build_context::build_qwen35moe() {
 
             const bool is_repeat_pass = is_looped &&
                     il >= (int) hparams.loop_end &&
-                    il < (int) hparams.loop_start + (int) hparams.n_loops * loop_region;
-            // MoE FFN of physical layer `src` at logical position il. Host
-            // expert banks get per-use aliases when the layer already ran.
-            auto build_moe = [&](const llama_layer & src, ggml_tensor * x, bool alias) {
-                auto w = [&](ggml_tensor * t) { return alias ? alias_host_weight(t) : t; };
-                return llm_build_std_moe_ffn(ctx0, lctx, src.ffn_norm, x,
-                        src.ffn_gate_inp,  nullptr,
-                        w(src.ffn_up_exps),   nullptr,
-                        w(src.ffn_gate_exps), nullptr,
-                        w(src.ffn_down_exps), nullptr,
-                        nullptr,
-                        src.ffn_up_shexp,    nullptr, // we don't have shared expert biases?
-                        src.ffn_gate_shexp,  nullptr,
-                        src.ffn_down_shexp,  nullptr,
-                        n_expert, n_expert_used,
-                        LLM_FFN_SILU, true, false, 0.0f,
-                        LLM_EXPERT_GATING_FUNC_SOFTMAX,
-                        LLM_FFN_SILU, cb, il, gf, true, w(src.ffn_up_gate_exps), nullptr, src.ffn_gate_inp_shexp);
-            };
-            ggml_tensor * ffn_inp = cur;
-            cur = build_moe(model.layers[il], ffn_inp, is_repeat_pass);
-            if (use_seam && il >= il_seam_first && il <= il_seam_last && (il - il_seam_first) % loop_region == 0) {
-                // Seam layer: both MoE blocks read the same input; outputs
-                // include the residual, so this blends only the FFN updates.
-                ggml_tensor * pre = build_moe(model.layers[hparams.loop_start - 1], ffn_inp, true);
-                cur = ggml_add(ctx0, ggml_scale(ctx0, cur, 1.0f - hparams.loop_seam_merge),
-                                     ggml_scale(ctx0, pre, hparams.loop_seam_merge));
-                cb(cur, "loop_seam_ffn_out", il);
-            }
+                    il < loop_total_end;
+            auto w = [&](ggml_tensor * t) { return is_repeat_pass ? alias_host_weight(t) : t; };
+            cur = llm_build_std_moe_ffn(ctx0, lctx, model.layers[il].ffn_norm, cur,
+                    model.layers[il].ffn_gate_inp,  nullptr,
+                    w(model.layers[il].ffn_up_exps),   nullptr,
+                    w(model.layers[il].ffn_gate_exps), nullptr,
+                    w(model.layers[il].ffn_down_exps), nullptr,
+                    nullptr,
+                    model.layers[il].ffn_up_shexp,    nullptr, // we don't have shared expert biases?
+                    model.layers[il].ffn_gate_shexp,  nullptr,
+                    model.layers[il].ffn_down_shexp,  nullptr,
+                    n_expert, n_expert_used,
+                    LLM_FFN_SILU, true, false, 0.0f,
+                    LLM_EXPERT_GATING_FUNC_SOFTMAX,
+                    LLM_FFN_SILU, cb, il, gf, true, w(model.layers[il].ffn_up_gate_exps), nullptr, model.layers[il].ffn_gate_inp_shexp);
 
             cur = lctx.cvec.apply_to(ctx0, cur, il);
+            if (use_delta_scale && il >= (int) hparams.loop_start && il < loop_total_end) {
+                cur = ggml_add(ctx0, inpL, ggml_scale(ctx0, ggml_sub(ctx0, cur, inpL), hparams.loop_delta_scale));
+                cb(cur, "loop_delta_out", il);
+            }
             cb(cur, "l_out", il);
 
             if (use_loop_cd) {
@@ -115,6 +110,13 @@ ggml_cgraph * llm_build_context::build_qwen35moe() {
                     cur = ggml_add(ctx0, cur, ggml_scale(ctx0, ggml_sub(ctx0, cur, loop_cd_prev), hparams.loop_cd_omega));
                     cb(cur, "loop_cd_out", il);
                 }
+            }
+
+            if (use_anchor && loop_anchor_in != nullptr &&
+                    il >= il_seam_first && il <= il_seam_last && (il - il_seam_first) % loop_region == 0) {
+                cur = ggml_add(ctx0, ggml_scale(ctx0, cur, 1.0f - hparams.loop_anchor),
+                                     ggml_scale(ctx0, loop_anchor_in, hparams.loop_anchor));
+                cb(cur, "loop_anchor_out", il);
             }
 
             inpL = cur;

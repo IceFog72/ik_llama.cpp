@@ -1391,6 +1391,7 @@ public:
 struct ggml_backend_sched_moe_ffn {
     struct task {
         int layer = -1;
+        int step = -1; // monotonic graph-order FFN index for loop-safe forecast expiry
         size_t group = 0;
         ggml_tensor * up = nullptr, * down = nullptr;
         ggml_tensor * join = nullptr;
@@ -1435,6 +1436,7 @@ struct ggml_backend_sched_moe_ffn {
     // canonical banks, so every pass hits the same (layer, expert) slots.
     std::vector<std::unique_ptr<task>> tasks;
     std::vector<std::unique_ptr<task>> repeats;
+    std::vector<int> layer_last_step; // last graph-order FFN step per physical layer
     std::unordered_map<const ggml_tensor *, task *> graph_tasks;
     struct invocation {
         task * owner = nullptr; // non-null until CPU result publication completes

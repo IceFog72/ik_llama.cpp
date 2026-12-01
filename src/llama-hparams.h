@@ -36,7 +36,8 @@ struct llama_hparams {
     uint32_t loop_start = 0;
     uint32_t loop_end = 0;
     float    loop_cd_omega = 0.0f;
-    float    loop_seam_merge = 0.0f;    // non-final pass ends use a START-1/END-1 merged layer
+    float    loop_anchor = 0.0f;        // loop-entry anchor blend at non-final pass ends
+    float    loop_delta_scale = 1.0f;   // residual delta scale inside looped layers
     uint32_t loop_gate_rank = 0;
     bool     loop_varying = false;
     bool     loop_tail_sparse = false;  // tail layers keep their unrolled index in the file

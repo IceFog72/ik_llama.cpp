@@ -469,7 +469,8 @@ extern "C" {
         int32_t loop_end;
         int32_t n_loops;
         float   loop_cd_omega;
-        float   loop_seam_merge; // 0 = off; weight of layer loop_start-1 in the seam layer
+        float   loop_anchor;      // 0 = off; blend loop-entry hidden state at non-final pass ends
+        float   loop_delta_scale; // 1 = off; scale residual update inside looped layers
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;    // only load the vocabulary, no weights

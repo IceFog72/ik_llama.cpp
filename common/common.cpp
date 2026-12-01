@@ -2159,11 +2159,23 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         }
         return true;
     }
-    if (arg == "--loop-seam-merge") {
+    if (arg == "--loop-anchor") {
         CHECK_ARG
         try {
-            params.loop_seam_merge = std::stof(argv[i]);
-            if (!(params.loop_seam_merge >= 0.0f && params.loop_seam_merge <= 1.0f)) {
+            params.loop_anchor = std::stof(argv[i]);
+            if (!(params.loop_anchor >= 0.0f && params.loop_anchor <= 1.0f)) {
+                invalid_param = true;
+            }
+        } catch (...) {
+            invalid_param = true;
+        }
+        return true;
+    }
+    if (arg == "--loop-delta-scale") {
+        CHECK_ARG
+        try {
+            params.loop_delta_scale = std::stof(argv[i]);
+            if (!(params.loop_delta_scale > 0.0f && std::isfinite(params.loop_delta_scale))) {
                 invalid_param = true;
             }
         } catch (...) {
@@ -3792,7 +3804,8 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-ctv-last,  --cache-type-v-last  TYPE,N", "KV cache data type for the last N layers of V  (default: %s,-1)", params.type_v_last.c_str() });
     options.push_back({ "*",           "-mtprot, --mtp-requantize-output-tensor type", "Use output requantized to type for MTP (default: %s)", params.extra_output_type.c_str() });
     options.push_back({ "*",           "       --loop-layers START-END:COUNT", "qwen35moe: repeat physical layers [START, END) COUNT times (default: off)" });
-    options.push_back({ "*",           "       --loop-seam-merge ALPHA", "on non-final loop passes, replace layer END-1 with a seam layer: attention weights alpha*(START-1) + (1-alpha)*(END-1), MoE outputs blended the same way (0 = off, default: %.2f)", (double)params.loop_seam_merge });
+    options.push_back({ "*",           "       --loop-anchor FLOAT", "blend loop-entry hidden state at non-final pass ends: (1-a)*h + a*h_enter (0 = off, default: %.2f)", (double)params.loop_anchor });
+    options.push_back({ "*",           "       --loop-delta-scale FLOAT", "scale residual updates inside looped layers: h + s*(f(h)-h) (1 = off, default: %.2f)", (double)params.loop_delta_scale });
     options.push_back({ "*",           "       --loop-cd-omega FLOAT", "LoopCD-Hidden exit extrapolation weight when looping (default: %.2f)", (double)params.loop_cd_omega });
     options.push_back({ "*",           "-ctkd, --cache-type-k-draft TYPE", "KV cache data type for K for the draft model" });
     options.push_back({ "*",           "-ctvd, --cache-type-v-draft TYPE", "KV cache data type for V for the draft model" });
@@ -4939,11 +4952,12 @@ struct llama_model_params common_model_params_to_llama(const gpt_params & params
     mparams.dsa             = params.dsa;
     mparams.nvfp4_precision = params.nvfp4_precision;
     mparams.fp8_precision = params.fp8_precision;
-    mparams.loop_start      = params.loop_start;
-    mparams.loop_end        = params.loop_end;
-    mparams.n_loops         = params.n_loops;
-    mparams.loop_seam_merge = params.loop_seam_merge;
-    mparams.loop_cd_omega   = params.loop_cd_omega;
+    mparams.loop_start       = params.loop_start;
+    mparams.loop_end         = params.loop_end;
+    mparams.n_loops          = params.n_loops;
+    mparams.loop_anchor      = params.loop_anchor;
+    mparams.loop_delta_scale = params.loop_delta_scale;
+    mparams.loop_cd_omega    = params.loop_cd_omega;
     mparams.flash_attn      = params.flash_attn;
     mparams.defer_experts   = params.defer_experts;
     mparams.defer_ple       = params.defer_ple;
