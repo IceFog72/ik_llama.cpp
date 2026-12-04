@@ -256,7 +256,8 @@ void common_params_speculative::clear_dft() {
     }
 
     model.clear();
-    params.clear();
+    // an embedded MTP predictor still reads its residency overrides from --draft-params
+    if (!has_stage_type(COMMON_SPECULATIVE_TYPE_MTP)) params.clear();
     mparams_dft.path.clear();
     cparams_dft = llama_context_default_params();
 }

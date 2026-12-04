@@ -2059,6 +2059,7 @@ void common_speculative_reset_draft_offload_defaults(gpt_params & params) {
     params.offload_policy.clear();
     params.moe_cache_size = 0;
     params.ngram_file.clear();
+    params.moe_resident_ubatch = 0; // the target's adaptive workspace cap
 }
 
 // apply -td/--threads-draft to a draft params copy
@@ -2247,6 +2248,8 @@ bool common_speculative_prepare_mtp_runtime(
                 ? std::min(params_base.moe_resident_mib, 128) : 128;
             if (!params.params.empty()) {
                 gpt_params overrides = params_mtp;
+                // the target's workspace cap is not inherited and must not fail validation
+                overrides.moe_resident_ubatch = 0;
                 if (!common_speculative_parse_params(params.params, overrides, false)) return false;
                 // Only residency overrides are new for embedded predictors.
                 // Preserve the existing MTP workspace, thread and state policy.
