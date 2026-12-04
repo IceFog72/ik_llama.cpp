@@ -1043,6 +1043,7 @@ struct ggml_backend_cuda_context {
     float fa_offset = 0.6931f; // ln(2)
     bool  fabsum = false;      // opt-in: bound the fp16 accumulation error in the tile FA kernel
     bool  fa_quant_tile = false; // opt-in: unpack quantized KV directly into MMA shared-memory tiles
+    bool  bf16_mmv = false; // opt-in: BF16 weights times 2..8 columns by a row kernel instead of cuBLAS
     unsigned fa_quant_tile_logged = 0;
 #ifdef USE_CUDA_GRAPH
     bool use_cuda_graph = true;

@@ -3247,6 +3247,61 @@ static __global__ void k_simple_gemm_T(int n, int nx, const src_t * x, const flo
     }
 }
 
+// BF16 weights times 2..8 F32 columns, one warp per weight row: each row is read once for all
+// columns. Without native BF16 (pre-Ampere) cuBLAS emulates these small GEMMs slowly.
+template <int ncols>
+static __global__ void k_bf16_rows_T(int n, int nrows, const nv_bfloat16 * x, const float * y, float * z,
+        size_t nb01, size_t nb11) {
+    const int row = blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
+    if (row >= nrows) return;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const auto * x2 = (const nv_bfloat162 *)(x + nb01 * row);
+    float sum[ncols] = {};
+    for (int j = lane; j < n/2; j += WARP_SIZE) {
+        const float2 v = __bfloat1622float2(x2[j]);
+#pragma unroll
+        for (int c = 0; c < ncols; ++c) {
+            // round activations to BF16 like the cuBLAS path, so the flag changes speed, not results
+            const float2 w = __bfloat1622float2(__float22bfloat162_rn(((const float2 *)(y + nb11 * c))[j]));
+            sum[c] = fmaf(v.x, w.x, fmaf(v.y, w.y, sum[c]));
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < ncols; ++c) {
+        const float s = warp_reduce_sum(sum[c]);
+        if (lane == 0) z[c * nrows + row] = s;
+    }
+}
+
+static bool ggml_cuda_mul_mat_bf16_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+        const ggml_tensor * src1, ggml_tensor * dst) {
+    const int64_t ncols = src1->ne[1];
+    if (!ctx.bf16_mmv || src0->type != GGML_TYPE_BF16 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            ncols < 2 || ncols > 8 || src0->ne[0] % 2 != 0 || src0->ne[2]*src0->ne[3] != 1 ||
+            src1->ne[2]*src1->ne[3] != 1 || !ggml_is_contiguous(src0) || src1->nb[0] != sizeof(float) ||
+            (src1->nb[1] / sizeof(float)) % 2 != 0 || !ggml_is_contiguous(dst) ||
+            (src0->buffer && ggml_backend_buft_is_cuda_split(src0->buffer->buft))) {
+        return false;
+    }
+    constexpr int nwarps = 4;
+    const int n = src0->ne[0], nrows = src0->ne[1];
+    const dim3 grid((nrows + nwarps - 1) / nwarps), block(nwarps * WARP_SIZE);
+    const auto * x = (const nv_bfloat16 *)src0->data;
+    const auto * y = (const float *)src1->data;
+    auto * z = (float *)dst->data;
+    const size_t nb01 = src0->nb[1] / sizeof(nv_bfloat16), nb11 = src1->nb[1] / sizeof(float);
+    switch (ncols) {
+        case 2: k_bf16_rows_T<2><<<grid, block, 0, ctx.stream()>>>(n, nrows, x, y, z, nb01, nb11); break;
+        case 3: k_bf16_rows_T<3><<<grid, block, 0, ctx.stream()>>>(n, nrows, x, y, z, nb01, nb11); break;
+        case 4: k_bf16_rows_T<4><<<grid, block, 0, ctx.stream()>>>(n, nrows, x, y, z, nb01, nb11); break;
+        case 5: k_bf16_rows_T<5><<<grid, block, 0, ctx.stream()>>>(n, nrows, x, y, z, nb01, nb11); break;
+        case 6: k_bf16_rows_T<6><<<grid, block, 0, ctx.stream()>>>(n, nrows, x, y, z, nb01, nb11); break;
+        case 7: k_bf16_rows_T<7><<<grid, block, 0, ctx.stream()>>>(n, nrows, x, y, z, nb01, nb11); break;
+        default: k_bf16_rows_T<8><<<grid, block, 0, ctx.stream()>>>(n, nrows, x, y, z, nb01, nb11); break;
+    }
+    return true;
+}
+
 static int ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const ggml_cgraph * cgraph, int node_n) {
 
@@ -3276,6 +3331,10 @@ static int ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
             }
             return node_n;
         }
+    }
+
+    if (ggml_cuda_mul_mat_bf16_rows(ctx, src0, src1, dst)) {
+        return node_n;
     }
 
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_q
@@ -6635,6 +6694,7 @@ struct cuda_params {
     float fa_offset = 0.6931f;
     bool  fabsum = false;
     bool  fa_quant_tile = false;
+    bool  bf16_mmv = false;
 #ifdef USE_CUDA_GRAPH
     bool use_cuda_graph = true;
     int  max_graphs = 0;
@@ -6701,6 +6761,10 @@ static cuda_params ggml_cuda_parse_params(const char * params_string) {
             else if (parsed[0] == "fa-quant-tile") {
                 is_good = parsed[1] == "0" || parsed[1] == "1";
                 if (is_good) params.fa_quant_tile = parsed[1] == "1";
+            }
+            else if (parsed[0] == "bf16-mmv") {
+                is_good = parsed[1] == "0" || parsed[1] == "1";
+                if (is_good) params.bf16_mmv = parsed[1] == "1";
             }
             else if (parsed[0] == "enable-p2p") {
                 is_good = read_value(parsed[1], params.enable_p2p);
@@ -6780,6 +6844,10 @@ GGML_CALL ggml_backend_t ggml_backend_cuda_init(int device, [[maybe_unused]] con
         if (params.fa_quant_tile != ctx->fa_quant_tile) {
             GGML_CUDA_LOG_INFO("%s: fa-quant-tile=%d (opt-in quantized KV tile loading for decode)\n", __func__, params.fa_quant_tile);
             ctx->fa_quant_tile = params.fa_quant_tile;
+        }
+        if (params.bf16_mmv != ctx->bf16_mmv) {
+            GGML_CUDA_LOG_INFO("%s: bf16-mmv=%d (BF16 weights with 2..8 columns use a row kernel)\n", __func__, params.bf16_mmv);
+            ctx->bf16_mmv = params.bf16_mmv;
         }
         enable_p2p = params.enable_p2p;
 #ifdef USE_CUDA_GRAPH
