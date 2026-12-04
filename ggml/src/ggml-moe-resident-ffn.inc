@@ -90,7 +90,7 @@ auto note = [sched](int why) { ++sched->moe_ffn_reject_n[why]; };
             if (ggml_backend_sched_moe_parse_layer_id(up->src[0], sched->moe_resident_layers, observed_layer)) {
                 if (!sched->moe_ffn) {
                     sched->moe_ffn = new ggml_backend_sched_moe_ffn;
-                    sched->moe_ffn->ring_size = 2 * sched->moe_resident_prefetch;
+                    sched->moe_ffn->ring_size = 2 * sched->moe_resident_prefetch + sched->moe_resident_steal;
                 }
                 sched->moe_ffn->new_policy = true;
                 sched->moe_ffn->observations[up] = observed_layer;
@@ -174,7 +174,7 @@ auto note = [sched](int why) { ++sched->moe_ffn_reject_n[why]; };
         }
         if (!sched->moe_ffn) {
             sched->moe_ffn = new ggml_backend_sched_moe_ffn;
-            sched->moe_ffn->ring_size = new_policy ? 2 * sched->moe_resident_prefetch : 0;
+            sched->moe_ffn->ring_size = new_policy ? 2 * sched->moe_resident_prefetch + sched->moe_resident_steal : 0;
         }
         auto & f = *sched->moe_ffn;
         f.new_policy = new_policy;

@@ -1411,6 +1411,11 @@ struct ggml_backend_sched_moe_ffn {
         ggml_tensor device_cpu{};
         ggml_tensor * host_nodes[2]{}, * device_nodes[2]{};
         ggml_cgraph host_graph{}, device_graph{};
+        // Second GPU pass over this layer's stolen CPU misses. Its own nodes keep
+        // CUDA graph keys (first node address) apart from the hit pass.
+        ggml_tensor steal_ids{}, steal_up{}, steal_down{};
+        ggml_tensor * steal_nodes[2]{};
+        ggml_cgraph steal_graph{};
         std::vector<int32_t> route_gpu;
         std::vector<int32_t> route_experts; // original IDs, independent of the CPU mask
     };
@@ -1737,6 +1742,10 @@ struct ggml_backend_sched_moe_ffn {
                 (unsigned long long)ring_uploads, (unsigned long long)ring_installed, (unsigned long long)ring_late,
                 (unsigned long long)ring_hits, (unsigned long long)ring_unused, (unsigned long long)ring_promotions,
                 (unsigned long long)ring_skipped, (unsigned long long)ring_bytes);
+        if (steal_layers) fprintf(stderr,
+                "ggml_backend_sched: moe-resident new steal layers=%llu experts=%llu rows=%llu bytes=%llu\n",
+                (unsigned long long)steal_layers, (unsigned long long)steal_experts,
+                (unsigned long long)steal_rows, (unsigned long long)steal_bytes);
         if (gated_layers) fprintf(stderr, "ggml_backend_sched: moe-resident new device join layers=%llu\n",
                 (unsigned long long)gated_layers);
         if (cpu_batch_rows) fprintf(stderr,
@@ -1786,7 +1795,7 @@ struct ggml_backend_sched_moe_ffn {
         bool installed = false, used = false;
         ggml_backend_event_t ready = nullptr;
     };
-    int ring_size = 0; // entries per group: twice the uploads allowed per layer
+    int ring_size = 0; // entries per group: twice the uploads allowed per layer, plus the steal limit
     std::vector<std::vector<ring_entry>> rings;
     ggml_backend_t prefetcher = nullptr; // dedicated copy stream for forecast uploads
     ggml_backend_event_t ring_fence = nullptr; // compute-stream point a forecast upload waits for
@@ -1794,6 +1803,10 @@ struct ggml_backend_sched_moe_ffn {
     ggml_backend_buffer_t pregate_host = nullptr;
     uint64_t ring_uploads = 0, ring_installed = 0, ring_late = 0, ring_hits = 0;
     uint64_t ring_unused = 0, ring_promotions = 0, ring_bytes = 0, ring_skipped = 0;
+    // Steal: one upload batch per layer into free ring entries, completed by steal_ready.
+    ggml_backend_event_t steal_ready = nullptr;
+    ggml_backend_buffer_t steal_ids = nullptr, steal_host = nullptr; // device steal-only IDs; pinned ID staging
+    uint64_t steal_layers = 0, steal_experts = 0, steal_rows = 0, steal_bytes = 0;
     void ring_reset() {
         ring_fence_ready = false;
         if (prefetcher) ggml_backend_synchronize(prefetcher);
@@ -1807,6 +1820,8 @@ struct ggml_backend_sched_moe_ffn {
         rings.clear();
         ggml_backend_event_free(ring_fence);
         ring_fence = nullptr;
+        ggml_backend_event_free(steal_ready);
+        steal_ready = nullptr;
         if (prefetcher) ggml_backend_free(prefetcher);
         prefetcher = nullptr;
         ggml_backend_buffer_free(pregate_host);
@@ -2151,7 +2166,7 @@ struct ggml_backend_sched_moe_ffn {
         if (uploader) ggml_backend_free(uploader);
         for (auto buffer : {histogram, histogram_host, slot_map, packed_output, upload_staging}) ggml_backend_buffer_free(buffer);
         ggml_backend_event_free(completion);
-        for (auto buffer : {activation, intermediate, output, ids, device_ids, device_cpu})
+        for (auto buffer : {activation, intermediate, output, ids, device_ids, device_cpu, steal_ids, steal_host})
             ggml_backend_buffer_free(buffer);
         ggml_backend_buffer_free(gate_buffer); // the last gate was released by finish() above
     }
@@ -2285,6 +2300,7 @@ struct ggml_backend_sched {
     bool moe_resident_zero_fill = false;
     bool moe_resident_grouping = false; // layout-grouped complete cache; shared cache by default
     int moe_resident_prefetch = 0; // next-layer forecast uploads per layer into the ring (new policy)
+    int moe_resident_steal = 0; // current-layer CPU misses uploaded into the ring and computed on the GPU (new policy)
     bool moe_resident_device_join = false; // GPU stream gate replaces the host CPU join (new policy)
     bool moe_resident_adaptive = false;
     bool moe_resident_refresh_pending = false;
@@ -2391,6 +2407,13 @@ void ggml_backend_sched_set_moe_resident_prefetch(ggml_backend_sched_t sched, in
     // Ring geometry is fixed for the lifetime of the complete-FFN state.
     GGML_ASSERT(!sched->is_alloc && !sched->moe_ffn);
     sched->moe_resident_prefetch = std::max(0, std::min(8, uploads_per_layer));
+}
+
+void ggml_backend_sched_set_moe_resident_steal(ggml_backend_sched_t sched, int experts_per_layer) {
+    if (!sched) return;
+    // Ring geometry is fixed for the lifetime of the complete-FFN state.
+    GGML_ASSERT(!sched->is_alloc && !sched->moe_ffn);
+    sched->moe_resident_steal = std::max(0, std::min(8, experts_per_layer));
 }
 
 void ggml_backend_sched_set_moe_resident_device_join(ggml_backend_sched_t sched, bool enabled) {

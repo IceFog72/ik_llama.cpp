@@ -2254,6 +2254,7 @@ bool common_speculative_prepare_mtp_runtime(
                 // residency. Parse without them first; inherit them only if residency stays auto.
                 gpt_params probe = overrides;
                 probe.moe_resident_prefetch = 0;
+                probe.moe_resident_steal = 0;
                 probe.moe_resident_device_join = false;
                 if (!common_speculative_parse_params(params.params, probe, false)) return false;
                 if (probe.moe_resident != -1) {
@@ -2268,6 +2269,7 @@ bool common_speculative_prepare_mtp_runtime(
                 params_mtp.moe_resident_zero_fill = overrides.moe_resident_zero_fill;
                 params_mtp.moe_resident_grouping = overrides.moe_resident_grouping;
                 params_mtp.moe_resident_prefetch = overrides.moe_resident_prefetch;
+                params_mtp.moe_resident_steal = overrides.moe_resident_steal;
                 params_mtp.moe_resident_device_join = overrides.moe_resident_device_join;
                 // the adaptive workspace cap is valid only with auto residency
                 if (params_mtp.moe_resident != -1) params_mtp.moe_resident_ubatch = 0;
@@ -2339,6 +2341,7 @@ bool common_speculative_prepare_startup(
         // this copy only resolves threads and affinity; inherited auto-only residency
         // options must not reject an override that disables residency
         params_dft.moe_resident_prefetch = 0;
+        params_dft.moe_resident_steal = 0;
         params_dft.moe_resident_device_join = false;
         if (!common_speculative_parse_params(params.params, params_dft, false)) {
             return false; // invalid --draft-params must abort startup
