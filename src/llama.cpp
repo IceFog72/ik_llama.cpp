@@ -8066,6 +8066,11 @@ static bool llama_adapt_resident_workspace(llama_context & lctx, uint32_t demand
     // Captures are invalidated before any new graph can reuse the old addresses.
     for (auto * ctx : contexts) scratch_bytes += ggml_backend_cuda_trim_compute(ctx->backends[0]);
 
+    // The predictor's warmup chunks by its own workspace. Keeping it at the
+    // generation size leaves the prefill VRAM to the target's larger graph.
+    auto size_for = [root, small](const llama_context * ctx, uint32_t n) {
+        return ctx == root ? n : std::min(n, small);
+    };
     auto build = [](llama_context & ctx, uint32_t n) {
         ctx.reset_scheduler();
         llama_token token = llama_token_bos(&ctx.model);
@@ -8079,7 +8084,7 @@ static bool llama_adapt_resident_workspace(llama_context & lctx, uint32_t demand
         for (auto * ctx : contexts) {
             const auto op = ctx->cparams.mtp_op_type;
             if (ctx->mtp_target_ctx) ctx->cparams.mtp_op_type = MTP_OP_WARMUP;
-            auto * graph = build(*ctx, n);
+            auto * graph = build(*ctx, size_for(ctx, n));
             std::vector<size_t> sizes(ctx->backends.size());
             if (graph) ggml_backend_sched_measure(ctx->sched, graph, sizes.data());
             bool ok = graph != nullptr;
@@ -8143,7 +8148,7 @@ static bool llama_adapt_resident_workspace(llama_context & lctx, uint32_t demand
         for (auto * ctx : contexts) {
             const auto op = ctx->cparams.mtp_op_type;
             if (ctx->mtp_target_ctx) ctx->cparams.mtp_op_type = MTP_OP_WARMUP;
-            auto * graph = build(*ctx, chosen);
+            auto * graph = build(*ctx, size_for(ctx, chosen));
             bool ok = graph && ggml_backend_sched_reserve(ctx->sched, graph);
             if (ok && ctx->mtp_target_ctx) {
                 ctx->cparams.mtp_op_type = MTP_OP_DRAFT_GEN;
@@ -8167,8 +8172,8 @@ static bool llama_adapt_resident_workspace(llama_context & lctx, uint32_t demand
     }
     size_t new_bytes = 0;
     for (auto * ctx : contexts) {
-        ctx->active_ubatch = chosen;
-        ctx->prefill_ubatch = prefill ? chosen : 0;
+        ctx->active_ubatch = size_for(ctx, chosen);
+        ctx->prefill_ubatch = prefill ? ctx->active_ubatch : 0;
         new_bytes += ggml_backend_sched_get_buffer_size(ctx->sched, ctx->backends[0]);
     }
     size_t free_after = 0;
