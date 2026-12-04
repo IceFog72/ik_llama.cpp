@@ -392,7 +392,7 @@ common_prefix find_common_text_token_prefix(const llama_context* ctx, const llam
     if (a.size() <= start || b.size() <= start) {
         return token_prefix;
     }
-    std::set<char> ignore_set = { ' ', '\n' ,'\r' };
+    std::set<char> ignore_set = { ' ', '\t', '\n' ,'\r' };
 
     llama_tokens a_sub(a.begin() + start, a.end());
     llama_tokens b_sub(b.begin() + start, b.end());
@@ -691,6 +691,12 @@ json oaicompat_chat_params_parse(
         else if (!response_type.empty() && response_type != "text") {
             throw std::invalid_argument("response_format type must be one of \"text\" or \"json_object\", but got: " + response_type);
         }
+    }
+
+    // An empty schema means "any JSON object", but not when tools are active: a response-format
+    // grammar would then take precedence over the tool-call grammar.
+    if (json_schema.is_object() && json_schema.empty() && !(has_tools && tool_choice != "none")) {
+        json_schema["type"] = "object";
     }
 
     // get input files
@@ -1384,6 +1390,22 @@ llama_tokens server_tokens::tokens_data() {
 const std::vector<llama_token>& server_tokens::get_text_tokens() const {
     GGML_ASSERT(!has_mtmd); // only allow this if mtmd is disabled
     return tokens;
+}
+
+// Text history for self-speculation (ngram-*/suffix) with mtmd: media positions (LLAMA_TOKEN_NULL)
+// are dropped, these drafters only need the text sequence, not positions.
+const std::vector<llama_token>& server_tokens::get_text_tokens_for_spec(std::vector<llama_token> & scratch) const {
+    if (!has_mtmd) {
+        return tokens;
+    }
+    scratch.clear();
+    scratch.reserve(tokens.size());
+    for (llama_token t : tokens) {
+        if (t != LLAMA_TOKEN_NULL) {
+            scratch.push_back(t);
+        }
+    }
+    return scratch;
 }
 
 // for compatibility with speculative decoding
