@@ -740,6 +740,7 @@ struct llama_context {
     struct ggml_tensor * inp_rel_pos = nullptr;
     struct ggml_tensor * inp_rel_pos_swa = nullptr;
     struct ggml_tensor * inp_ple_rows = nullptr; // I32 [ple_n_heads * n_batch], qwen4exp n-gram rows
+    struct ggml_tensor * inp_ple_emb  = nullptr; // F32 [ple_head_dim, ple_n_heads * n_batch], rows gathered by --engram-cache
     struct ggml_tensor * inp_pos_bucket;    // I32 [n_batch|n_kv, n_batch]
     struct ggml_tensor * inp_embd_enc;      // F32 [n_embd, n_outputs_enc]
     struct ggml_tensor * inp_KQ_mask_cross; // F32 [n_outputs_enc, n_batch]
@@ -778,6 +779,9 @@ struct llama_context {
 
     // token at each position of a sequence, read by the PLE n-gram hash
     std::map<llama_seq_id, std::vector<llama_token>> ple_hist;
+    std::vector<int32_t> ple_ids;       // n-gram rows of the ubatch when the graph takes gathered rows
+    uint64_t ple_job          = 0;      // --engram-prefetch job of the running decode, 0 = none
+    uint32_t ple_ubatch_first = 0;      // batch index of the ubatch whose inputs are being set
 
     // per-graph memo of Hadamard-rotated activations (prism.hadamard folded weights):
     // several folded weights consume the same input activation; rotate it once per graph.

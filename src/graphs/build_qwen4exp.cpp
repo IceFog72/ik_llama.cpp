@@ -180,6 +180,7 @@ static ggml_tensor * qwen4exp_ple(
         const delta_net   & delta,
         ggml_tensor       * hidden,
         ggml_tensor       * rows,
+        ggml_tensor       * gathered,
         ggml_tensor       * state_all,
         bool                reset_state,
         const std::vector<bool> & reset_pos,
@@ -194,7 +195,8 @@ static ggml_tensor * qwen4exp_ple(
 
     // get_rows lays the head dimension out slowest, which is the flatten order the
     // projections expect
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.tok_embd_per_layer, rows);
+    // --engram-cache gathers the rows on the host; otherwise get_rows reads the table
+    ggml_tensor * emb = gathered ? gathered : ggml_get_rows(ctx0, model.tok_embd_per_layer, rows);
     cb(emb, "ple_emb", il);
     emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
     cb(emb, "ple_embd", il);
@@ -566,6 +568,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         // the fill sites assert on these buffers; the MTP graph consumes neither
         lctx.inp_s_seq_qnext = nullptr;
         lctx.inp_ple_rows    = nullptr;
+        lctx.inp_ple_emb     = nullptr;
 
         const int32_t hc_dim = hc * n_embd;
         ggml_tensor * hidden = build_inp_mtp_states(hc_dim);       // target's pre-mixer wide stream
@@ -603,12 +606,16 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 n_embd, hc, n_tokens, 1);
         cb(res_hc, "hc_residual", -1);
 
-        if (hparams.ple_n_heads > 0) {
+        lctx.inp_ple_rows = nullptr;
+        lctx.inp_ple_emb  = nullptr;
+        if (hparams.ple_n_heads > 0 && model.engram && model.engram->caching()) {
+            lctx.inp_ple_emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, hparams.ple_n_heads * n_tokens);
+            cb(lctx.inp_ple_emb, "inp_ple_emb", -1);
+            ggml_set_input(lctx.inp_ple_emb);
+        } else if (hparams.ple_n_heads > 0) {
             lctx.inp_ple_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, hparams.ple_n_heads * n_tokens);
             cb(lctx.inp_ple_rows, "inp_ple_rows", -1);
             ggml_set_input(lctx.inp_ple_rows);
-        } else {
-            lctx.inp_ple_rows = nullptr;
         }
     }
 
@@ -631,7 +638,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         }
 
         if (hparams.is_ple(il)) {
-            res_hc = qwen4exp_ple(*this, ctx0, gf, lctx, model, hparams, *delta_opt, res_hc, lctx.inp_ple_rows,
+            res_hc = qwen4exp_ple(*this, ctx0, gf, lctx, model, hparams, *delta_opt, res_hc, lctx.inp_ple_rows, lctx.inp_ple_emb,
                     kv_self.s_l[il], ple_reset_state, ple_reset_pos, n_embd, n_tokens, il, cb, per_step_ple);
         }
 

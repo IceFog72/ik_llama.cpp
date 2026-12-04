@@ -472,6 +472,9 @@ extern "C" {
         float   loop_anchor;      // 0 = off; blend loop-entry hidden state at non-final pass ends
         float   loop_delta_scale; // 1 = off; scale residual update inside looped layers
 
+        // qwen4exp n-gram table read from the file through a row cache of this many MiB (Linux; 0 = off, implies defer_ple)
+        int32_t engram_cache_mib;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;    // only load the vocabulary, no weights
         bool use_mmap;      // use mmap if possible
@@ -489,6 +492,7 @@ extern "C" {
         bool defer_experts;    // defer expert mmap residency to speed up model loading (Linux only)
         bool defer_ple;        // keep sparse tables (PLE, engram) on the file instead of resident in memory (Linux and Windows only)
         bool swa_compress;     // must match llama_context_params::swa_compress; the fit also assumes that context's n_ubatch
+        bool engram_prefetch;  // load a decode batch's n-gram table rows in the background, ubatch by ubatch (Linux)
     };
 
     enum llama_moe_cache_policy {

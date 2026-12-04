@@ -428,6 +428,7 @@ static const char * llama_expert_gating_func_name(llm_expert_gating_func_type ty
 }
 
 llama_model::~llama_model() {
+    engram.reset();
     for (struct ggml_context * ctx : ctxs) {
         ggml_free(ctx);
     }
@@ -5877,6 +5878,51 @@ static bool llm_load_tensors(
     return true;
 }
 
+static void llama_model_init_engram(llama_model_loader & ml, llama_model & model, const llama_model_params & params) {
+    const ggml_tensor * table = model.tok_embd_per_layer;
+    if (table == nullptr) {
+        LLAMA_LOG_WARN("%s: --engram-cache/--engram-prefetch: the model has no n-gram table; ignoring them\n", __func__);
+        return;
+    }
+    const auto * w = ml.get_weight(ggml_get_name(table));
+    if (w == nullptr) {
+        LLAMA_LOG_WARN("%s: --engram-cache/--engram-prefetch: %s is not in the model files; ignoring them\n", __func__, ggml_get_name(table));
+        return;
+    }
+    // the reader decodes the bytes on the file, so a table converted at load (FP8/NVFP4 import,
+    // MXFP4 repack, folded .scale) would be read in the wrong format
+    if (!w->f8_scale.empty() || !w->nvfp4_scale.empty() || !w->expert_scale.empty() || w->mxfp4_repack) {
+        LLAMA_LOG_WARN("%s: --engram-cache/--engram-prefetch: %s is converted at load (%s); ignoring them\n",
+                __func__, ggml_get_name(table), ggml_type_name(w->tensor->type));
+        return;
+    }
+    // a hot-swap reload would replace the table under the reader's cached rows and file offset
+    if (std::getenv("LLAMA_HOTSWAP_ENABLED") != nullptr) {
+        LLAMA_LOG_WARN("%s: --engram-cache/--engram-prefetch are off while LLAMA_HOTSWAP_ENABLED is set\n", __func__);
+        return;
+    }
+    // the madvise prefetch needs the table aliased from a mapping in its on-file layout
+    const void * mapped = nullptr;
+    if (table->data && table->type == w->tensor->type) {
+        for (const auto & m : model.mappings) {
+            const auto * base = (const uint8_t *) m->addr();
+            const auto * dp   = (const uint8_t *) table->data;
+            if (dp >= base && dp + ggml_nbytes(table) <= base + m->size()) {
+                mapped = table->data;
+                break;
+            }
+        }
+    }
+    llama_engram_reader::table_info info;
+    info.path        = ml.files.at(w->idx)->get_path();
+    info.file_offset = w->offs;
+    info.type        = w->tensor->type;
+    info.ne0         = w->tensor->ne[0];
+    info.n_rows      = w->tensor->ne[1];
+    info.mapped      = mapped;
+    model.engram = llama_engram_reader::create(info, (size_t) params.engram_cache_mib << 20, params.engram_prefetch);
+}
+
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static int llama_model_load(const std::string & fname, llama_model & model, llama_model_params & params) {
     try {
@@ -5892,7 +5938,9 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
         // MiniMax-M3 sparse attention runs only without GPU devices (see llama_init_from_model), so do not load its indexer
         model.dsa = params.dsa && llama_get_device_count(model, 0) == 0;
 
-        ml.defer_ple = params.defer_ple;
+        // the engram cache reads the table from the file, so the table must not be loaded into memory
+        const bool defer_ple = params.defer_ple || params.engram_cache_mib > 0;
+        ml.defer_ple = defer_ple;
 
         try {
             llm_load_arch(ml, model);
@@ -5965,7 +6013,7 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             LLAMA_LOG_WARN("%s: deferred expert loading is only supported on Linux; ignoring defer_experts\n", __func__);
 #endif
         }
-        if (params.defer_ple) {
+        if (defer_ple) {
 #if defined(__linux__) || defined(_WIN32)
             ml.build_ple_tensor_index();
             if (ml.ple_tensor_index.empty()) {
@@ -6018,6 +6066,10 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
         }
 
         model.fp8_w8a8 = ml.fp8_w8a8;
+
+        if ((params.engram_cache_mib > 0 || params.engram_prefetch) && !params.dry_run) {
+            llama_model_init_engram(ml, model, params);
+        }
         // ---- populate reload registry ONLY when hot-swap is requested ----
         if (std::getenv("LLAMA_HOTSWAP_ENABLED") != nullptr) {
             model.reload = std::make_unique<reload_info>(ml);
@@ -6153,6 +6205,99 @@ static void llama_prefetch_rows(const ggml_tensor * w, const int32_t * ids, int 
     GGML_UNUSED(ids);
     GGML_UNUSED(n);
 #endif
+}
+
+// an embedding ubatch has no token ids, and this feeds get_rows into a 320 M row table,
+// so every position still needs a defined row. The reference hashes the image placeholder
+// here; without that key EOS just makes the span a segment boundary
+static llama_token llama_ple_image_token(const llama_hparams & hp) {
+    return hp.ple_image_token_id != 0 ? (llama_token) hp.ple_image_token_id : hp.ple_eos_token_id;
+}
+
+// qwen4exp n-gram hash: a token and its predecessors prev(1 .. ngram_size-1) give one table row
+// per head, written to out[0 .. ple_n_heads). A predecessor at or past EOS is EOS.
+template <typename Prev>
+static void llama_ple_hash_token(const llama_hparams & hp, llama_token tok, Prev && prev, int32_t * out) {
+    const int32_t     n_gram   = hp.ple_ngram_size;
+    const int32_t     per_gram = hp.ple_heads_per_ngram;
+    const llama_token eos      = hp.ple_eos_token_id;
+
+    llama_token ctx_toks[LLAMA_MAX_PLE_NGRAM];
+    ctx_toks[0] = tok;
+    bool cut = false;
+    for (int32_t s = 1; s < n_gram; ++s) {
+        ctx_toks[s] = cut ? eos : prev(s);
+        if (ctx_toks[s] == eos) {
+            cut = true;
+        }
+    }
+
+    for (int32_t n = 2; n <= n_gram; ++n) {
+        uint64_t mixed = (uint64_t) ctx_toks[0] * hp.ple_layer_multipliers[0];
+        for (int32_t j = 1; j < n; ++j) {
+            mixed ^= (uint64_t) ctx_toks[j] * hp.ple_layer_multipliers[j];
+        }
+        const int32_t base = (n - 2) * per_gram;
+        for (int32_t g = 0; g < per_gram; ++g) {
+            const int32_t h_i = base + g;
+            out[h_i] = (int32_t) (mixed % hp.ple_head_vocab_sizes[h_i] + hp.ple_head_offsets[h_i]);
+        }
+    }
+}
+
+// --engram-prefetch: hash the whole batch the way llama_set_inputs will, ubatch after ubatch,
+// and hand the rows to the reader. Advisory: results never depend on it.
+static void llama_ple_prefetch_batch(llama_context & lctx, const llama_batch & batch, uint32_t n_ubatch) {
+    // a decode step's few rows are cheaper to request inline than to hand to a thread
+    constexpr int32_t min_tokens = 16;
+
+    lctx.ple_job = 0;
+    auto * engram = lctx.model.engram.get();
+    const auto & hp = lctx.model.hparams;
+    if (engram == nullptr || !engram->prefetching() || hp.ple_n_heads == 0 ||
+            lctx.cparams.mtp_op_type != MTP_OP_NONE || batch.n_tokens < min_tokens ||
+            batch.pos == nullptr || batch.seq_id == nullptr) {
+        return;
+    }
+    const int32_t     n_heads = hp.ple_n_heads;
+    const llama_token eos     = hp.ple_eos_token_id;
+    const llama_token img_tok = llama_ple_image_token(hp);
+    auto tok_of = [&](int32_t k) -> llama_token {
+        return batch.token ? batch.token[k] : img_tok;
+    };
+    auto key = [](llama_seq_id seq, llama_pos pos) {
+        return ((uint64_t) (uint32_t) seq << 32) | (uint32_t) pos;
+    };
+
+    std::vector<int32_t> ids((size_t) batch.n_tokens * n_heads);
+    // tokens set_inputs will have written to the history by the time it reaches token i
+    std::unordered_map<uint64_t, llama_token> seen;
+    seen.reserve(batch.n_tokens);
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        const llama_pos    pos  = batch.pos[i];
+        const llama_seq_id seq  = batch.seq_id[i][0];
+        const auto         hist = lctx.ple_hist.find(seq);
+        auto prev = [&](int32_t s) -> llama_token {
+            const int32_t j = i - s;
+            if (j >= 0 && batch.seq_id[j][0] == seq && batch.pos[j] == pos - s) {
+                return tok_of(j);
+            }
+            const llama_pos p = pos - s;
+            if (p < 0) {
+                return eos;
+            }
+            if (auto it = seen.find(key(seq, p)); it != seen.end()) {
+                return it->second;
+            }
+            if (hist != lctx.ple_hist.end() && p < (llama_pos) hist->second.size()) {
+                return hist->second[p];
+            }
+            return eos;
+        };
+        llama_ple_hash_token(hp, tok_of(i), prev, ids.data() + (size_t) i * n_heads);
+        seen[key(seq, pos)] = tok_of(i);
+    }
+    lctx.ple_job = engram->prefetch(std::move(ids), (size_t) n_ubatch * n_heads);
 }
 
 // DeepSeek-V4.1 engram row indices for one engram layer: map every token through the
@@ -7512,24 +7657,23 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         }
     }
 
-    if (lctx.inp_ple_rows) {
+    if (lctx.inp_ple_rows || lctx.inp_ple_emb) {
         const auto & hp = lctx.model.hparams;
 
-        const int32_t     n_tokens = batch.n_tokens;
-        const int32_t     n_gram   = hp.ple_ngram_size;
-        const int32_t     n_heads  = hp.ple_n_heads;
-        const int32_t     per_gram = hp.ple_heads_per_ngram;
-        const llama_token eos      = hp.ple_eos_token_id;
+        const int32_t n_tokens = batch.n_tokens;
+        const int32_t n_heads  = hp.ple_n_heads;
+        const llama_token eos  = hp.ple_eos_token_id;
 
-        GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_ple_rows->buffer));
-        int32_t * data = (int32_t *) lctx.inp_ple_rows->data;
+        int32_t * data;
+        if (lctx.inp_ple_rows) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_ple_rows->buffer));
+            data = (int32_t *) lctx.inp_ple_rows->data;
+        } else {
+            lctx.ple_ids.resize((size_t) n_tokens * n_heads);
+            data = lctx.ple_ids.data();
+        }
 
-        // an embedding ubatch has no token ids, and this feeds get_rows into a 320 M row table,
-        // so every position still needs a defined row. The reference hashes the image placeholder
-        // here; without that key EOS just makes the span a segment boundary
-        const llama_token img_tok = hp.ple_image_token_id != 0
-            ? (llama_token) hp.ple_image_token_id
-            : eos;
+        const llama_token img_tok = llama_ple_image_token(hp);
         auto tok_of = [&](int32_t k) -> llama_token {
             return batch.token ? batch.token[k] : img_tok;
         };
@@ -7553,29 +7697,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 }
                 return eos;
             };
-
-            std::vector<llama_token> ctx_toks(n_gram);
-            ctx_toks[0] = tok_of(i);
-            bool cut = false;
-            for (int32_t s = 1; s < n_gram; ++s) {
-                ctx_toks[s] = cut ? eos : prev(s);
-                if (ctx_toks[s] == eos) {
-                    cut = true;
-                }
-            }
-
-            for (int32_t n = 2; n <= n_gram; ++n) {
-                uint64_t mixed = (uint64_t) ctx_toks[0] * hp.ple_layer_multipliers[0];
-                for (int32_t j = 1; j < n; ++j) {
-                    mixed ^= (uint64_t) ctx_toks[j] * hp.ple_layer_multipliers[j];
-                }
-                const int32_t base = (n - 2) * per_gram;
-                for (int32_t g = 0; g < per_gram; ++g) {
-                    const int32_t h_i = base + g;
-                    data[i * n_heads + h_i] =
-                        (int32_t) (mixed % hp.ple_head_vocab_sizes[h_i] + hp.ple_head_offsets[h_i]);
-                }
-            }
+            llama_ple_hash_token(hp, tok_of(i), prev, data + (size_t) i * n_heads);
 
             if ((llama_pos) hist.size() <= pos) {
                 hist.resize(pos + 1, eos);
@@ -7583,7 +7705,13 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             hist[pos] = tok_of(i);
         }
 
-        llama_prefetch_rows(lctx.model.tok_embd_per_layer, data, n_tokens * n_heads);
+        if (lctx.inp_ple_emb) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_ple_emb->buffer));
+            lctx.model.engram->gather(data, (size_t) n_tokens * n_heads, (float *) lctx.inp_ple_emb->data);
+        } else if (!(lctx.ple_job && lctx.model.engram &&
+                     lctx.model.engram->wait_requested(lctx.ple_job, (size_t) (lctx.ple_ubatch_first + n_tokens) * n_heads))) {
+            llama_prefetch_rows(lctx.model.tok_embd_per_layer, data, n_tokens * n_heads);
+        }
     }
 
     if (lctx.inp_pos_bucket) {
@@ -8152,6 +8280,8 @@ static int llama_decode_internal(
         ckpt.per_step_n_tokens = capture_conv ? batch_all.n_tokens : -1;
     }
 
+    llama_ple_prefetch_batch(lctx, batch_all, n_ubatch);
+
     bool warned_qnext_mixed_repeat = false;
     bool replayed = false;
     for (uint32_t cur_token = 0; cur_token < n_tokens_all; ) {
@@ -8496,6 +8626,7 @@ static int llama_decode_internal(
                     ? (int32_t) lctx.dsv41_replay.keep : (int32_t) n_tokens, false);
         }
         //fprintf(stderr, "%s: setting inputs\n", __func__);
+        lctx.ple_ubatch_first = cur_token;
         llama_set_inputs(lctx, u_batch);
 #if IK_PRINT_TIMING == 1
         tim2 = ggml_time_us();
@@ -8911,6 +9042,8 @@ static int llama_encode_internal(
 
     ggml_backend_sched_alloc_graph(lctx.sched, gf);
 
+    lctx.ple_job          = 0;
+    lctx.ple_ubatch_first = 0;
     llama_set_inputs(lctx, batch);
 
     llama_graph_compute(lctx, gf, n_threads);
@@ -9584,6 +9717,7 @@ struct llama_model_params llama_model_default_params() {
         /*.loop_cd_omega               =*/ 0.0f,
         /*.loop_anchor                 =*/ 0.0f,
         /*.loop_delta_scale            =*/ 1.0f,
+        /*.engram_cache_mib            =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.use_mmap                    =*/ true,
         /*.use_mlock                   =*/ false,
@@ -9600,6 +9734,7 @@ struct llama_model_params llama_model_default_params() {
         /*.defer_experts               =*/ false,
         /*.defer_ple                   =*/ false,
         /*.swa_compress                =*/ false,
+        /*.engram_prefetch             =*/ false,
     };
 
 #ifdef GGML_USE_METAL

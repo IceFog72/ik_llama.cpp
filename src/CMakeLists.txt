@@ -48,6 +48,7 @@ add_library(llama
             llama-grammar.cpp
             llama-sampling.cpp
             llama-mmap.cpp
+            llama-engram.cpp
             llama-model-loader.cpp
             llama-load-tensors.cpp
             llama-build-context.h

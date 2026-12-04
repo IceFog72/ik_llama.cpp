@@ -501,6 +501,8 @@ struct gpt_params {
     bool defer_experts     = false; // if true, defer expert mmap residency to speed up model loading (Linux only)
     bool defer_ple         = false; // if true, keep the per-layer token embedding on the file (Linux and Windows only)
     std::string ngram_file = "";    // separate GGUF with the n-gram tables (per-layer token embedding, Engram)
+    int  engram_cache_mib  = 0;     // qwen4exp n-gram table row cache in MiB, read with O_DIRECT (0 = off)
+    bool engram_prefetch   = false; // load a batch's n-gram table rows in the background, ubatch by ubatch
     bool prefetch_experts  = false; // if true, stream mmap'd MoE expert weights into the page cache (Linux only)
     int  prefetch_experts_threads = 0; // number of expert prefetch workers (<=0 = auto)
     bool k_cache_hadamard  = false; // if true, use Hadamard transform for the K-cache (only makes sense with quantized cache)

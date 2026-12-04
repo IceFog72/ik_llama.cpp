@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-arch.h"
 #include "llama-mmap.h"
+#include "llama-engram.h"
 #include "llama-vocab.h"
 #include "llama-hparams.h"
 
@@ -721,6 +722,10 @@ struct llama_model {
 
     // Set by llm_apply_khad_pretransform once H is folded into wv_b/kv_b_pp.
     bool khad_pretransformed = false;
+
+    // --engram-cache / --engram-prefetch reader for tok_embd_per_layer; null when both are off.
+    // Declared after mappings, so it stops its threads before the mappings are unmapped.
+    std::unique_ptr<llama_engram_reader> engram;
 
     ~llama_model();
 
