@@ -691,6 +691,15 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 model.layers[il].hc_ffn_up,   model.layers[il].hc_ffn_inject,
                 &inject, n_embd, il, cb);
 
+        if (model.layers[il].ffn_gate_inp == nullptr) {
+            // dense Qwen4: the hc mixer already normalized the input
+            cur = llm_build_ffn(ctx0, lctx, nullptr, cur,
+                    model.layers[il].ffn_up,   NULL, NULL,
+                    model.layers[il].ffn_gate, NULL, NULL,
+                    model.layers[il].ffn_down, NULL, NULL,
+                    NULL,
+                    LLM_FFN_SILU, LLM_FFN_PAR, cb, il, gf);
+        } else
         cur = llm_build_std_moe_ffn(ctx0, lctx, nullptr, cur,
                 model.layers[il].ffn_gate_inp,  nullptr,
                 model.layers[il].ffn_up_exps,   nullptr,

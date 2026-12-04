@@ -1064,6 +1064,7 @@ void llm_load_hparams(
                 }
 
                 switch (hparams.n_layer - hparams.nextn_predict_layers) {
+                    case 40: model.type = e_model::MODEL_35B_A3B;  break; // Qwen4-35B-A3B
                     case 48: model.type = e_model::MODEL_125B_A6B; break;
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }

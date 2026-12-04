@@ -2401,10 +2401,6 @@ bool create_tensors_helper::create_qwen4exp_tensors(const LLM_TN & tn) {
     const int32_t idx_head   = hparams.indexer_head_size;
     const int32_t idx_n_head = hparams.indexer_n_head;
 
-    if (n_expert_used == 0) {
-        throw std::runtime_error("n_expert_used must be > 0 when QWEN4EXP MoE tensors are present");
-    }
-
     for (int i = 0; i < n_layer; ++i) {
         ggml_context * ctx_layer = ctx_for_layer(i);
         ggml_context * ctx_split = ctx_for_layer_split(i);
@@ -2462,6 +2458,15 @@ bool create_tensors_helper::create_qwen4exp_tensors(const LLM_TN & tn) {
                     n_embd, num_v_heads, num_v_heads, lf, layer.ssm_beta, layer.ssm_alpha);
             layer.ssm_norm   = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_NORM,   "weight", i), {head_v_dim}, lf);
             layer.ssm_out    = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_OUT,    "weight", i), {value_dim, n_embd}, lf);
+        }
+
+        // dense Qwen4 checkpoints carry a plain SwiGLU FFN and no shared expert
+        if (n_expert == 0) {
+            const int64_t n_ff_il = hparams.n_ff(i);
+            layer.ffn_gate = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff_il}, lf);
+            layer.ffn_up   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff_il}, lf);
+            layer.ffn_down = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff_il, n_embd}, lf);
+            continue;
         }
 
         auto ffn_ctx = ctx_split;

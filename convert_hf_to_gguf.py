@@ -3124,9 +3124,34 @@ class SenseNovaLoopModel(Qwen3_5TextModel):
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
 
-@Model.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+@Model.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
+                "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM",
+                "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM")
 class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN4EXP
+
+    def set_vocab(self):
+        # Qwen4 ships no tokenizer.json at the root: load the one in tokenizer-compat/
+        compat = self.dir_model / "tokenizer-compat"
+        if (self.dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
+            super().set_vocab()
+            return
+        dir_model = self.dir_model
+        self.dir_model = compat
+        try:
+            super().set_vocab()
+        finally:
+            self.dir_model = dir_model
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        res = super().get_vocab_base_pre(tokenizer)
+        # Qwen4 hashes like Qwen3.5 but is tiktoken-encoded (ignore_merges)
+        tokenizer_json = self.dir_model / "tokenizer.json"
+        if res == "qwen35" and tokenizer_json.is_file():
+            with open(tokenizer_json, encoding="utf-8") as f:
+                if json.load(f).get("model", {}).get("ignore_merges"):
+                    res = "qwen4"
+        return res
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -3160,11 +3185,11 @@ class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
         layer_types = hp["layer_types"]
 
         self.gguf_writer.add_attention_compress_ratios(
-            [ratio if layer_types[i] == "full_attention" else 0 for i in range(n_layer)]
+            [0 if layer_types[i] == "linear_attention" else ratio for i in range(n_layer)]
             + [ratio] * (self.block_count - n_layer)
         )
 
-        ple_layers = [i - 1 for i in hp["ple_layer_ids"]]
+        ple_layers = [i - 1 for i in hp.get("ple_layer_ids") or []]
         if not ple_layers or self.mtp_only:
             return
         self.gguf_writer.add_ple_layers(ple_layers)
