@@ -680,11 +680,12 @@ static llama_batch spec_bench_make_batch(
         const llama_tokens & tokens,
         int                  offset,
         int                  n_tokens,
-        int                  n_past) {
+        int                  n_past,
+        bool                 all_logits) {
     llama_batch batch = llama_batch_init(n_tokens, 0, 1);
     for (int i = 0; i < n_tokens; ++i) {
         // Keep positions and sequence ids available for MTP/DFlash feature capture.
-        common_batch_add(batch, tokens[offset + i], n_past + i, { 0 }, true);
+        common_batch_add(batch, tokens[offset + i], n_past + i, { 0 }, all_logits || i == n_tokens - 1);
     }
     return batch;
 }
@@ -750,7 +751,7 @@ static spec_bench_attempt_result spec_bench_run_attempt(
     while (!embd.empty()) {
         for (int i = 0; i < (int) embd.size(); i += params.n_batch) {
             int n_eval = std::min(params.n_batch, (int) embd.size() - i);
-            llama_batch batch = spec_bench_make_batch(embd, i, n_eval, n_past);
+            llama_batch batch = spec_bench_make_batch(embd, i, n_eval, n_past, llama_mtp_hidden_needs_all_outputs(ctx));
             const int decode_result = llama_decode(ctx, batch);
             if (decode_result != 0) {
                 llama_batch_free(batch);
@@ -883,7 +884,7 @@ static spec_bench_attempt_result spec_bench_run_attempt(
 
         for (int i = 0; i < (int) embd.size(); i += params.n_batch) {
             int n_eval = std::min(params.n_batch, (int) embd.size() - i);
-            llama_batch batch = spec_bench_make_batch(embd, i, n_eval, n_past);
+            llama_batch batch = spec_bench_make_batch(embd, i, n_eval, n_past, llama_mtp_hidden_needs_all_outputs(ctx));
             const int decode_result = llama_decode(ctx, batch);
             if (decode_result != 0) {
                 llama_batch_free(batch);

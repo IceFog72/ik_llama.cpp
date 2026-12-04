@@ -2250,7 +2250,17 @@ bool common_speculative_prepare_mtp_runtime(
                 gpt_params overrides = params_mtp;
                 // the target's workspace cap is not inherited and must not fail validation
                 overrides.moe_resident_ubatch = 0;
-                if (!common_speculative_parse_params(params.params, overrides, false)) return false;
+                // Inherited auto-only options would reject an override that disables
+                // residency. Parse without them first; inherit them only if residency stays auto.
+                gpt_params probe = overrides;
+                probe.moe_resident_prefetch = 0;
+                probe.moe_resident_device_join = false;
+                if (!common_speculative_parse_params(params.params, probe, false)) return false;
+                if (probe.moe_resident != -1) {
+                    overrides = probe;
+                } else if (!common_speculative_parse_params(params.params, overrides, false)) {
+                    return false;
+                }
                 // Only residency overrides are new for embedded predictors.
                 // Preserve the existing MTP workspace, thread and state policy.
                 params_mtp.moe_resident = overrides.moe_resident;
@@ -2259,6 +2269,8 @@ bool common_speculative_prepare_mtp_runtime(
                 params_mtp.moe_resident_grouping = overrides.moe_resident_grouping;
                 params_mtp.moe_resident_prefetch = overrides.moe_resident_prefetch;
                 params_mtp.moe_resident_device_join = overrides.moe_resident_device_join;
+                // the adaptive workspace cap is valid only with auto residency
+                if (params_mtp.moe_resident != -1) params_mtp.moe_resident_ubatch = 0;
             }
             LOG_INF("%s: embedded predictor residency=%d cap=%d MiB profiler=%s\n", __func__,
                     params_mtp.moe_resident, params_mtp.moe_resident_mib,
@@ -2324,6 +2336,10 @@ bool common_speculative_prepare_startup(
         params_dft.cpu_affinity.clear();
         params_dft.cpu_affinity_auto = false;
         params_dft.cpu_affinity_configured = false;
+        // this copy only resolves threads and affinity; inherited auto-only residency
+        // options must not reject an override that disables residency
+        params_dft.moe_resident_prefetch = 0;
+        params_dft.moe_resident_device_join = false;
         if (!common_speculative_parse_params(params.params, params_dft, false)) {
             return false; // invalid --draft-params must abort startup
         }

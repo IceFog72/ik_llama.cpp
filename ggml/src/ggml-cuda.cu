@@ -3280,6 +3280,8 @@ static bool ggml_cuda_mul_mat_bf16_rows(ggml_backend_cuda_context & ctx, const g
             ncols < 2 || ncols > 8 || src0->ne[0] % 2 != 0 || src0->ne[2]*src0->ne[3] != 1 ||
             src1->ne[2]*src1->ne[3] != 1 || !ggml_is_contiguous(src0) || src1->nb[0] != sizeof(float) ||
             (src1->nb[1] / sizeof(float)) % 2 != 0 || !ggml_is_contiguous(dst) ||
+            // the kernel reads both operands two elements at a time
+            uintptr_t(src0->data) % sizeof(nv_bfloat162) != 0 || uintptr_t(src1->data) % sizeof(float2) != 0 ||
             (src0->buffer && ggml_backend_buft_is_cuda_split(src0->buffer->buft))) {
         return false;
     }

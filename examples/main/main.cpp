@@ -862,8 +862,10 @@ int main(int argc, char ** argv) {
                 llama_batch batch = {};
                 if (need_prompt_target_features) {
                     batch = llama_batch_init(n_eval, 0, 1);
+                    // hidden rows are kept for every batch row; logits only where the predictor needs them
+                    const bool all_logits = llama_mtp_hidden_needs_all_outputs(ctx);
                     for (int j = 0; j < n_eval; ++j) {
-                        common_batch_add(batch, embd[i + j], n_past + j, { 0 }, true);
+                        common_batch_add(batch, embd[i + j], n_past + j, { 0 }, all_logits || j == n_eval - 1);
                     }
                 } else {
                     batch = llama_batch_get_one(&embd[i], n_eval, n_past, 0);
