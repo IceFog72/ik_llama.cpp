@@ -2575,7 +2575,7 @@ llm_expert_gating_func_type   gating_op,
         // predicted misses during this layer's CPU work; the IDs never enter math.
         if (lctx.cparams.moe_resident_prefetch > 0 && input->type == GGML_TYPE_F32 &&
                 input->ne[1] >= 1 && input->ne[1] <= 4 && il >= 0 &&
-                ffn_norm == lctx.model.layers[il].ffn_norm && !ffn_norm->extra) {
+                ffn_norm && ffn_norm == lctx.model.layers[il].ffn_norm && !ffn_norm->extra) {
             const auto & hp = lctx.model.hparams;
             const int n_target = int(hp.n_layer) - int(hp.nextn_predict_layers);
             // Logical layer il + 1 follows a loop seam when looping; tag the
