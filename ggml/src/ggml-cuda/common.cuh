@@ -1044,6 +1044,7 @@ struct ggml_backend_cuda_context {
     bool  fabsum = false;      // opt-in: bound the fp16 accumulation error in the tile FA kernel
     bool  fa_quant_tile = false; // opt-in: unpack quantized KV directly into MMA shared-memory tiles
     bool  bf16_mmv = false; // opt-in: BF16 weights times 2..8 columns by a row kernel instead of cuBLAS
+    bool  mmvq_row_warp = false; // opt-in: quantized mat-vec rows too short for split-K use one warp per row
     unsigned fa_quant_tile_logged = 0;
 #ifdef USE_CUDA_GRAPH
     bool use_cuda_graph = true;

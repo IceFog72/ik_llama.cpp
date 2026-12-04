@@ -55,7 +55,8 @@ static void ggml_cuda_op_mul_mat_vec_q_impl(ggml_backend_cuda_context & ctx, ggm
                    /* unary_op */ unary_op,
                    /* limit    */ limit > 1e-6f ? limit : INFINITY,
                    /* beta     */ beta,
-                   /* beta_linear */ beta_linear
+                   /* beta_linear */ beta_linear,
+                   /* row_warp */ ctx.mmvq_row_warp
     };
 
     switch (type) {

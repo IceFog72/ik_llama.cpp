@@ -6697,6 +6697,7 @@ struct cuda_params {
     bool  fabsum = false;
     bool  fa_quant_tile = false;
     bool  bf16_mmv = false;
+    bool  mmvq_row_warp = false;
 #ifdef USE_CUDA_GRAPH
     bool use_cuda_graph = true;
     int  max_graphs = 0;
@@ -6767,6 +6768,10 @@ static cuda_params ggml_cuda_parse_params(const char * params_string) {
             else if (parsed[0] == "bf16-mmv") {
                 is_good = parsed[1] == "0" || parsed[1] == "1";
                 if (is_good) params.bf16_mmv = parsed[1] == "1";
+            }
+            else if (parsed[0] == "mmvq-row-warp") {
+                is_good = parsed[1] == "0" || parsed[1] == "1";
+                if (is_good) params.mmvq_row_warp = parsed[1] == "1";
             }
             else if (parsed[0] == "enable-p2p") {
                 is_good = read_value(parsed[1], params.enable_p2p);
@@ -6850,6 +6855,10 @@ GGML_CALL ggml_backend_t ggml_backend_cuda_init(int device, [[maybe_unused]] con
         if (params.bf16_mmv != ctx->bf16_mmv) {
             GGML_CUDA_LOG_INFO("%s: bf16-mmv=%d (BF16 weights with 2..8 columns use a row kernel)\n", __func__, params.bf16_mmv);
             ctx->bf16_mmv = params.bf16_mmv;
+        }
+        if (params.mmvq_row_warp != ctx->mmvq_row_warp) {
+            GGML_CUDA_LOG_INFO("%s: mmvq-row-warp=%d (short quantized rows use one warp per row)\n", __func__, params.mmvq_row_warp);
+            ctx->mmvq_row_warp = params.mmvq_row_warp;
         }
         enable_p2p = params.enable_p2p;
 #ifdef USE_CUDA_GRAPH

@@ -513,6 +513,68 @@ static void mul_mat_vec_q_cuda_T(const mmvq_args & args, cudaStream_t stream) {
     }
 }
 
+// One warp per row, MMVQ_ROW_WARPS rows per block, no cross-warp reduction. For rows too short to
+// keep every warp of the split-K kernel busy (Q8_0 K=256 fills one warp of four).
+#define MMVQ_ROW_WARPS 4
+template <ggml_type type, int ncols_y>
+__launch_bounds__(MMVQ_ROW_WARPS*WARP_SIZE)
+static __global__ void mul_mat_vec_q_row_warp(const void * __restrict__ vx, const void * __restrict__ vy,
+        const float * __restrict__ bias, float * __restrict__ dst,
+        const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst) {
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int tpb = ggml_cuda_type_traits<type>::qi / get_vdr_mmvq(type); // threads per quant block
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    const int row = blockIdx.x*MMVQ_ROW_WARPS + threadIdx.y;
+    if (row >= nrows_x) {
+        return;
+    }
+    const int blocks_per_row_x = ncols_x / qk;
+    const int blocks_per_col_y = nrows_y / QK8_1;
+    const int kqs = get_vdr_mmvq(type) * (threadIdx.x % tpb);
+    const block_q8_1 * y = (const block_q8_1 *) vy;
+    float tmp[ncols_y] = {0.0f};
+    for (int kbx = threadIdx.x / tpb; kbx < blocks_per_row_x; kbx += WARP_SIZE / tpb) {
+        const int kby = kbx * (qk/QK8_1);
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+            tmp[j] += vec_dot_q_cuda(vx, &y[j*blocks_per_col_y + kby], row*blocks_per_row_x + kbx, kqs);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < ncols_y; ++j) {
+        const float sum = warp_reduce_sum(tmp[j]);
+        if (threadIdx.x == 0) {
+            dst[j*nrows_dst + row] = sum + (bias ? bias[row] : 0.0f);
+        }
+    }
+}
+
+template <ggml_type type>
+static bool mul_mat_vec_q_row_warp_cuda(const mmvq_args & args, int nwarps, cudaStream_t stream) {
+    constexpr int tpb = ggml_cuda_type_traits<type>::qi / get_vdr_mmvq(type);
+    if constexpr (tpb > WARP_SIZE || WARP_SIZE % tpb != 0) {
+        return false;
+    } else {
+        const int64_t busy_warps = (args.ncols_x / ggml_blck_size(type) * tpb + WARP_SIZE - 1) / WARP_SIZE;
+        if (busy_warps >= nwarps || args.ne2 > 1 || args.ids_data || args.vx_g || args.ncols_y > 4) {
+            return false;
+        }
+        const dim3 block_nums((args.nrows_x + MMVQ_ROW_WARPS - 1) / MMVQ_ROW_WARPS, 1, 1);
+        const dim3 block_dims(WARP_SIZE, MMVQ_ROW_WARPS, 1);
+        const auto * bias = (const float *) args.bias_u;
+#define MMVQ_ROW_WARP_CASE(n) case n: mul_mat_vec_q_row_warp<type, n><<<block_nums, block_dims, 0, stream>>>( \
+            args.vx_u, args.vy, bias, args.dst, args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst); break;
+        switch (args.ncols_y) {
+            MMVQ_ROW_WARP_CASE(1)
+            MMVQ_ROW_WARP_CASE(2)
+            MMVQ_ROW_WARP_CASE(3)
+            MMVQ_ROW_WARP_CASE(4)
+        }
+#undef MMVQ_ROW_WARP_CASE
+        return true;
+    }
+}
+
 template <ggml_type type>
 static void mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) {
     int nwarps = 1;
@@ -522,6 +584,9 @@ static void mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) {
         nwarps = args.ncols_y <= 4 ? 4 : 2;
         if (args.ncols_y == 1 && ((type == GGML_TYPE_Q2_K && cc < CC_TURING) || (type == GGML_TYPE_Q3_K && cc < CC_AMPERE))) {
             nwarps = 2;
+        }
+        if (args.row_warp && mul_mat_vec_q_row_warp_cuda<type>(args, nwarps, stream)) {
+            return;
         }
     }
     switch (nwarps) {
