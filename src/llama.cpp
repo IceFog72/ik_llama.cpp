@@ -7795,6 +7795,15 @@ static bool llama_context_has_mtp_outputs(const llama_context & lctx) {
         llm_arch_is_dsv4(lctx.model.arch));
 }
 
+bool llama_mtp_hidden_needs_all_outputs(const llama_context * ctx) {
+    // qwen4exp hands its predictor the wide stream of every batch row before
+    // selecting logits rows. Limited to the adaptive residency workspace, whose
+    // per-row output reservation this keeps out of decode VRAM.
+    return !(ctx->cparams.moe_resident_ubatch && ctx->cparams.mtp &&
+             ctx->model.arch == LLM_ARCH_QWEN4EXP &&
+             ctx->model.hparams.n_embd_out > ctx->model.hparams.n_embd);
+}
+
 static size_t llama_output_reserve(
         llama_context & lctx,
                size_t   n_outputs,
@@ -8016,10 +8025,12 @@ static void llama_resident_workspace_generation(llama_context & ctx) {
 }
 
 // Output rows to reserve for an adaptive-workspace graph of n_tokens. An MTP
-// target outputs every prompt row for its predictor; reserving only -wgt rows
-// lets the arena outgrow the reservation at runtime and run out of VRAM.
+// target whose callers flag every prompt row as an output needs logits for all
+// of them; reserving only -wgt rows lets the arena outgrow the reservation at
+// runtime and run out of VRAM.
 static int llama_resident_reserve_outputs(const llama_context & ctx, uint32_t n_tokens) {
-    return llama_context_has_mtp_outputs(ctx) && ctx.cparams.mtp_op_type == MTP_OP_NONE
+    return llama_context_has_mtp_outputs(ctx) && ctx.cparams.mtp_op_type == MTP_OP_NONE &&
+            llama_mtp_hidden_needs_all_outputs(&ctx)
             ? int(n_tokens) : ctx.cparams.worst_graph_tokens;
 }
 

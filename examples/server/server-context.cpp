@@ -644,7 +644,8 @@ void server_slot::reset() {
 
 bool server_slot::need_embd() const {
     // stateless MTP assistants only need the last prompt hidden row
-    return embedding || (uses_mtp() && common_speculative_needs_all_target_hidden(spec));
+    return embedding || (uses_mtp() && common_speculative_needs_all_target_hidden(spec) &&
+            llama_mtp_hidden_needs_all_outputs(ctx));
 }
 
 bool server_slot::uses_mtp() const {
@@ -5389,7 +5390,7 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             const int tok_idx = slot.i_batch - i;
 
             if (slot.uses_mtp() && slot.n_decoded == 0) {
-                const int out_idx = batch_out_index(slot.i_batch);
+                const int out_idx = llama_mtp_hidden_needs_all_outputs(ctx) ? batch_out_index(slot.i_batch) : tok_idx;
                 (void) common_speculative_capture_output_hidden(slot.spec, ctx, out_idx, slot.id, slot.n_past);
             }
 

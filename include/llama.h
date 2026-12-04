@@ -1812,6 +1812,11 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
 
     LLAMA_API bool llama_model_step35_has_nextn_weights(const struct llama_model * model);
 
+    // False when the MTP target returns its hidden row for every batch row whatever the logits
+    // flags, so callers request logits only for the rows they sample (embeddings then follow
+    // batch row order). True means every row whose hidden state is needed must be an output.
+    LLAMA_API bool llama_mtp_hidden_needs_all_outputs(const struct llama_context * ctx);
+
     // Set which, if any, MTP operation the context will use
     LLAMA_API void llama_set_mtp_op_type(struct llama_context * ctx, enum llama_mtp_op_type mtp_op_type);
 
