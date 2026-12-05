@@ -168,6 +168,7 @@ class Keys:
 
     class SSM:
         GROUP_COUNT = "{arch}.ssm.group_count"
+        OUTPUT_GATE_SILU = "{arch}.ssm.output_gate_silu"
         CONV_KERNEL    = "{arch}.ssm.conv_kernel"
         INNER_SIZE     = "{arch}.ssm.inner_size"
         STATE_SIZE     = "{arch}.ssm.state_size"
