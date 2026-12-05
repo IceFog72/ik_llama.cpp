@@ -1396,6 +1396,7 @@ struct ggml_backend_sched_moe_ffn {
         ggml_tensor * up = nullptr, * down = nullptr;
         ggml_tensor * join = nullptr;
         ggml_tensor * pregate = nullptr; // next-layer forecast IDs (opt-in prefetch), never a math input
+        bool pregate_late = false; // pregate follows this FFN (deferred region): read it at the join
         task * next = nullptr; // following FFN task in graph order; target of pregate/ring prefetch
         // Device join: after computing, the CPU worker copies these host_down rows
         // to pack_dst (pinned), then stores gate_value. 0 = host join.
@@ -1413,7 +1414,7 @@ struct ggml_backend_sched_moe_ffn {
         ggml_cgraph host_graph{}, device_graph{};
         // Second GPU pass over this layer's stolen CPU misses. Its own nodes keep
         // CUDA graph keys (first node address) apart from the hit pass.
-        ggml_tensor steal_ids{}, steal_up{}, steal_down{};
+        ggml_tensor steal_ids{}, steal_up{}, steal_down{}, steal_input{};
         ggml_tensor * steal_nodes[2]{};
         ggml_cgraph steal_graph{};
         std::vector<int32_t> route_gpu;
@@ -1454,6 +1455,9 @@ struct ggml_backend_sched_moe_ffn {
         bool forecast = false; // prediction_experts holds the next layer's forecast
         bool gated = false;     // device join: the worker releases a GPU-side gate
         bool published = false; // gated result upload queued; settle still pending
+        bool pregate_queued = false; // late forecast readback queued, completed by pregate_ready
+        size_t ring_rows = 0; // rows for resident_ring_pass, queued at the join
+        std::vector<ggml_backend_event_t> ring_waits; // uploads the ring pass reads
         int64_t published_us = 0;
         std::vector<int> missing;
         std::vector<bool> protected_slots;
@@ -1631,7 +1635,7 @@ struct ggml_backend_sched_moe_ffn {
                 ++ring_samples;
             }
             if (prev.has_hits) {
-                gpu_hits += ggml_backend_cuda_moe_elapsed_us(prev.has_wait ? prev.wait_end : prev.routed, prev.hits_end);
+                gpu_hits += ggml_backend_cuda_moe_elapsed_us(prev.routed, prev.hits_end);
                 ++hits_samples;
             }
             prev.layer = -1;
@@ -1738,10 +1742,10 @@ struct ggml_backend_sched_moe_ffn {
                 (unsigned long long)prediction_selected, (unsigned long long)prediction_correct,
                 (unsigned long long)prediction_uploads, (unsigned long long)prediction_used, learned_routes.size());
         if (ring_uploads || ring_skipped) fprintf(stderr,
-                "ggml_backend_sched: moe-resident new prefetch uploads=%llu installed=%llu waited=%llu hits=%llu unused=%llu promoted=%llu skipped=%llu bytes=%llu\n",
-                (unsigned long long)ring_uploads, (unsigned long long)ring_installed, (unsigned long long)ring_late,
+                "ggml_backend_sched: moe-resident new prefetch uploads=%llu late=%llu hits=%llu unused=%llu promoted=%llu skipped=%llu bytes=%llu readback_wait=%.1f ms\n",
+                (unsigned long long)ring_uploads, (unsigned long long)ring_late,
                 (unsigned long long)ring_hits, (unsigned long long)ring_unused, (unsigned long long)ring_promotions,
-                (unsigned long long)ring_skipped, (unsigned long long)ring_bytes);
+                (unsigned long long)ring_skipped, (unsigned long long)ring_bytes, pregate_wait_us / 1e3);
         if (steal_layers) fprintf(stderr,
                 "ggml_backend_sched: moe-resident new steal layers=%llu experts=%llu rows=%llu bytes=%llu\n",
                 (unsigned long long)steal_layers, (unsigned long long)steal_experts,
@@ -1785,14 +1789,15 @@ struct ggml_backend_sched_moe_ffn {
     bool upload_job = false, upload_stop = false;
     std::atomic<uint64_t> upload_host_us{0};
     uint64_t admission_us = 0;
-    // Opt-in next-layer prefetch ring. Entry i of a group lives at cache index
-    // slots.size() + i in the same bank storage, so one bank descriptor covers
-    // both. Entries are transient: installed for one layer, then retired or
+    // Ring of forecast (next-layer prefetch) and stolen experts. Entry i of a group
+    // lives at cache index slots.size() + i in the same bank storage, so one bank
+    // descriptor covers both. Entries are never in the mapping: the host routes
+    // rows to them for one layer, then they are retired or
     // promoted into the cache by a device copy. Only the host thread mutates them.
     struct ring_entry {
         int layer = -1, expert = -1;
         const void * data[3]{};
-        bool installed = false, used = false;
+        bool used = false; // a row was routed to the entry; retirement promotes it
         ggml_backend_event_t ready = nullptr;
     };
     int ring_size = 0; // entries per group: twice the uploads allowed per layer, plus the steal limit
@@ -1801,17 +1806,23 @@ struct ggml_backend_sched_moe_ffn {
     ggml_backend_event_t ring_fence = nullptr; // compute-stream point a forecast upload waits for
     bool ring_fence_ready = false; // device join recorded ring_fence at publication
     ggml_backend_buffer_t pregate_host = nullptr;
-    uint64_t ring_uploads = 0, ring_installed = 0, ring_late = 0, ring_hits = 0;
+    ggml_backend_event_t pregate_ready = nullptr; // late forecast readback
+    uint64_t pregate_wait_us = 0;
+    uint64_t ring_uploads = 0, ring_late = 0, ring_hits = 0;
     uint64_t ring_unused = 0, ring_promotions = 0, ring_bytes = 0, ring_skipped = 0;
     // Steal: one upload batch per layer into free ring entries, completed by steal_ready.
     ggml_backend_event_t steal_ready = nullptr;
-    ggml_backend_buffer_t steal_ids = nullptr, steal_host = nullptr; // device steal-only IDs; pinned ID staging
+    ggml_backend_buffer_t steal_ids = nullptr, steal_host = nullptr; // device ring-pass IDs; pinned ID staging
+    // The ring pass runs at the join, after the graph may have reused the FFN's
+    // input and intermediate memory: it uses private copies.
+    ggml_backend_buffer_t steal_input = nullptr, steal_mid = nullptr;
     uint64_t steal_layers = 0, steal_experts = 0, steal_rows = 0, steal_bytes = 0;
+    double cpu_us_per_expert = 0; // CPU job time per unique expert (EMA); sizes steal
     void ring_reset() {
         ring_fence_ready = false;
         if (prefetcher) ggml_backend_synchronize(prefetcher);
         for (auto & ring : rings) for (auto & r : ring) {
-            r.layer = r.expert = -1; r.installed = r.used = false;
+            r.layer = r.expert = -1; r.used = false;
         }
     }
     void ring_release() {
@@ -1826,6 +1837,8 @@ struct ggml_backend_sched_moe_ffn {
         prefetcher = nullptr;
         ggml_backend_buffer_free(pregate_host);
         pregate_host = nullptr;
+        ggml_backend_event_free(pregate_ready);
+        pregate_ready = nullptr;
     }
     void ensure_upload_worker() {
         if (upload_worker.joinable()) return;
@@ -2166,7 +2179,8 @@ struct ggml_backend_sched_moe_ffn {
         if (uploader) ggml_backend_free(uploader);
         for (auto buffer : {histogram, histogram_host, slot_map, packed_output, upload_staging}) ggml_backend_buffer_free(buffer);
         ggml_backend_event_free(completion);
-        for (auto buffer : {activation, intermediate, output, ids, device_ids, device_cpu, steal_ids, steal_host})
+        for (auto buffer : {activation, intermediate, output, ids, device_ids, device_cpu, steal_ids, steal_host,
+                steal_input, steal_mid})
             ggml_backend_buffer_free(buffer);
         ggml_backend_buffer_free(gate_buffer); // the last gate was released by finish() above
     }
@@ -3103,6 +3117,7 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
         split->i_start = 0;
         split->n_inputs = 0;
         int cur_backend_id = split->backend_id;
+        int ffn_after = -1; // index right after the previous non-view node if it is an FFN node
         std::vector<int> node_split(sched->hash_set.size, -1);
         for (; i < graph->n_nodes; i++) {
             struct ggml_tensor * node = graph->nodes[i];
@@ -3117,8 +3132,12 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
 
             // check if we should start a new split based on the sources of the current node
             bool need_new_split = false;
-            const bool ffn_boundary = ggml_backend_sched_moe_ffn_node(sched, node) ||
-                    (i > 0 && ggml_backend_sched_moe_ffn_node(sched, graph->nodes[i - 1]));
+            // An FFN node has a split of its own. Views after it belong to the
+            // following split, so that boundary sits right after the FFN node.
+            const bool is_ffn = ggml_backend_sched_moe_ffn_node(sched, node);
+            const int boundary = ffn_after >= 0 ? ffn_after : i;
+            const bool ffn_boundary = is_ffn || ffn_after >= 0;
+            ffn_after = is_ffn ? i + 1 : -1;
             if (node->op == GGML_OP_REDUCE) {
                 sched->has_reduce = true;
             }
@@ -3160,7 +3179,7 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
             }
 
             if (node_backend_id != cur_backend_id || need_new_split) {
-                split->i_end = i;
+                split->i_end = boundary;
                 i_split++;
                 if (i_split >= sched->splits_capacity) {
                     sched->splits_capacity *= 2;
@@ -3170,7 +3189,7 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
                 GGML_ASSERT(i_split < GGML_SCHED_MAX_SPLITS);
                 split = &sched->splits[i_split];
                 split->backend_id = node_backend_id;
-                split->i_start = i;
+                split->i_start = boundary;
                 split->n_inputs = 0;
                 cur_backend_id = node_backend_id;
             }

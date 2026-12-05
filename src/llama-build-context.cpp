@@ -2547,7 +2547,8 @@ llm_expert_gating_func_type   gating_op,
          const llm_build_cb & cb, int il, ggml_cgraph * graph, bool add_input,
          ggml_tensor * up_gate_exps, ggml_tensor * up_gate_exps_b,
          ggml_tensor * shexp_gate,
-         ggml_tensor * add_extra) {
+         ggml_tensor * add_extra,
+         ggml_tensor * forecast) {
 
     auto split_up_exps    = up_exps ? (ggml_split_tensor_t *)up_exps->extra : nullptr;
     auto split_gate_exps  = gate_exps ? (ggml_split_tensor_t *)gate_exps->extra : nullptr;
@@ -2632,6 +2633,10 @@ llm_expert_gating_func_type   gating_op,
             cb(routed_out, "routed_out_with_inp", il);
         }
         ggml_build_forward_expand(graph, overlap_shared ? routed_down : routed_out);
+        // A caller-built next-layer forecast (opt-in prefetch). In the deferred
+        // region it runs while the CPU computes misses; the scheduler reads it
+        // back at the join. Without that region the scheduler ignores it.
+        if (forecast) ggml_build_forward_expand(graph, forecast);
 
         bool handled_add_extra = false;
         if (up_shexp && gate_shexp && down_shexp) {

@@ -179,11 +179,6 @@ static void resident_mapping(ggml_backend_sched_t sched, ggml_backend_t gpu, boo
         if (s.layer >= 0 && s.expert >= 0)
             f.mapping_scratch[size_t(s.layer) * sched->moe_resident_n_expert + s.expert] = int32_t(p);
     }
-    for (size_t gi = 0; gi < f.rings.size(); ++gi) for (size_t i = 0; i < f.rings[gi].size(); ++i) {
-        const auto & r = f.rings[gi][i];
-        if (r.installed) f.mapping_scratch[size_t(r.layer) * sched->moe_resident_n_expert + r.expert] =
-                int32_t(f.groups[gi].slots.size() + i);
-    }
     auto map = resident_vector(f.slot_map, GGML_TYPE_I32, f.mapping.size());
     // Keep the reusable DMA source at its stable address. Callers fence the
     // previous source before this update; batch retirement fences reservation.
@@ -419,6 +414,7 @@ static ggml_status resident_gpu_ffn(ggml_backend_sched_moe_ffn & f,
     auto ** nodes = steal ? t.steal_nodes : t.device_nodes;
     auto & graph = steal ? t.steal_graph : t.device_graph;
     up = *t.up; down = *t.down;
+    if (steal) { ggml_backend_sched_moe_ffn_bind(up, f.steal_mid); up.src[2] = &t.steal_input; }
     // The CUDA prefill histogram consumes original expert IDs. These custom
     // nodes consume physical cache IDs and must not enter that histogram.
     up.op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0x52534e50;
@@ -671,19 +667,13 @@ static void resident_record_token_routes(ggml_backend_sched_t sched,
 // Opt-in next-layer prefetch ring. Ordering contract (one compute stream, host
 // thread only): a retired entry's last readers (its layer's GPU FFN and any
 // promotion copy) are queued before the ring_fence record that every forecast
-// upload waits on before overwriting an entry. An installed entry makes the
-// compute stream wait on its upload event, so a late upload delays only the
+// upload waits on before overwriting an entry. The ring pass waits on the
+// upload events of the entries it reads, so a late upload delays only the
 // GPU half of its layer, which runs alongside that layer's CPU experts.
 static bool resident_position_valid(const ggml_backend_sched_moe_ffn & f, size_t group,
         const ggml_backend_sched_moe_ffn::task & t, int expert, int position) {
     const auto & g = f.groups[group];
-    if (size_t(position) < g.slots.size()) return ggml_backend_sched_moe_ffn_match(g.slots[position], t, expert);
-    const size_t i = size_t(position) - g.slots.size();
-    if (group >= f.rings.size() || i >= f.rings[group].size()) return false;
-    const auto & r = f.rings[group][i];
-    if (!r.installed || r.layer != t.layer || r.expert != expert) return false;
-    for (int b = 0; b < 3; ++b) if (r.data[b] != (t.banks[b] ? t.banks[b]->data : nullptr)) return false;
-    return true;
+    return size_t(position) < g.slots.size() && ggml_backend_sched_moe_ffn_match(g.slots[position], t, expert);
 }
 
 // A used forecast becomes a cache entry by a device copy: no PCIe or host RAM traffic.
@@ -737,31 +727,20 @@ static void resident_ring_promote(ggml_backend_sched_t sched, size_t group, size
     f.mapping_dirty = true;
 }
 
-// Publish this layer's forecasts in the mapping and retire all others.
-// Mapping publication does not read weights. The caller queues these waits
-// after CPU input readback, but before any GPU weight readers.
-static std::vector<ggml_backend_event_t> resident_ring_service(
-        ggml_backend_sched_t sched, int layer, ggml_backend_t gpu) {
+// Retire every entry not forecast or stolen for this layer; promote used ones
+// into the cache by device copy. Ring entries are never in the mapping: the
+// host routes rows to them explicitly and resident_ring_pass computes them, so
+// neither a late upload nor a remap stalls the cached-hit pass. Callers run
+// this before any GPU weight reader of the layer.
+static void resident_ring_service(ggml_backend_sched_t sched, int layer, ggml_backend_t gpu) {
     auto & f = *sched->moe_ffn;
-    std::vector<ggml_backend_event_t> waits;
     for (size_t gi = 0; gi < f.rings.size(); ++gi) for (size_t i = 0; i < f.rings[gi].size(); ++i) {
         auto & r = f.rings[gi][i];
-        if (r.layer < 0) continue;
-        if (r.layer == layer) {
-            if (!r.installed && !r.used && r.ready) {
-                if (!ggml_backend_cuda_moe_event_ready(r.ready)) { waits.push_back(r.ready); ++f.ring_late; }
-                r.installed = true; ++f.ring_installed; f.mapping_dirty = true;
-                continue;
-            }
-            if (!r.installed) continue;
-        }
-        // used without installed: a steal entry, never in the mapping
+        if (r.layer < 0 || r.layer == layer) continue;
         if (r.used) resident_ring_promote(sched, gi, i, gpu);
         else ++f.ring_unused;
-        if (r.installed) f.mapping_dirty = true;
-        r.layer = r.expert = -1; r.installed = r.used = false;
+        r.layer = r.expert = -1; r.used = false;
     }
-    return waits;
 }
 
 // Upload up to N predicted, non-resident experts of the next FFN task from pinned
@@ -807,7 +786,7 @@ static void resident_ring_prefetch(ggml_backend_sched_t sched, const ggml_backen
             f.ring_bytes += bank->nb[2];
         }
         ggml_backend_event_record(entry->ready);
-        entry->layer = next; entry->expert = e; entry->installed = entry->used = false;
+        entry->layer = next; entry->expert = e; entry->used = false;
         ++issued; ++f.ring_uploads;
     }
     f.ring_fence_ready = false;
@@ -815,17 +794,22 @@ static void resident_ring_prefetch(ggml_backend_sched_t sched, const ggml_backen
 
 // Steal: move part of this layer's CPU misses to the GPU. With pinned weights,
 // host DRAM serves the CPU expert scan and a DMA together faster than either
-// alone (measured 17 + 10.8 GB/s against 22.3 GB/s for the scan alone), so
-// ~2/5 of the misses finish on the GPU about when the CPU finishes the rest.
-// One upload batch on the copy stream, one event, one extra GPU pass. Stolen
-// experts take free ring entries marked used but not installed: they stay out
-// of the mapping (a remap waits for the previous layer), and ring retirement
-// still promotes the useful ones by device copy.
+// alone (measured 17 + 10.8 GB/s against 22.3 GB/s for the scan alone). Move an
+// expert only if the uploads up to it finish before the CPU's remaining work:
+// s * upload + latency < (misses - s) * cpu, with measured per-expert times.
+// One upload batch on the copy stream recorded by steal_ready; the rows run in
+// resident_ring_pass. Ring retirement promotes the useful entries.
 // Returns the stolen row count; f.cpu_ids, f.gpu_ids and missing are updated.
 static size_t resident_steal(ggml_backend_sched_t sched, ggml_backend_sched_moe_ffn::task & t,
         ggml_backend_t gpu, int k, std::vector<int> & missing) {
     auto & f = *sched->moe_ffn;
-    const int want = std::min(sched->moe_resident_steal, int(missing.size()) * 2 / 5);
+    constexpr double latency_us = 30; // copy launch and the ring pass
+    size_t expert_bytes = 0;
+    for (auto * bank : t.banks) if (bank) expert_bytes += bank->nb[2];
+    const double upload = expert_bytes * f.upload_us_per_byte, cpu = f.cpu_us_per_expert;
+    const int n = int(missing.size());
+    int want = 0;
+    while (want < sched->moe_resident_steal && (want + 1) * upload + latency_us < (n - want - 1) * cpu) ++want;
     if (want <= 0 || t.group >= f.rings.size()) return 0;
     for (auto * bank : t.banks) if (bank && !ggml_moe_resident_bank_pinned(bank)) return 0;
     auto & g = f.groups[t.group];
@@ -833,11 +817,8 @@ static size_t resident_steal(ggml_backend_sched_t sched, ggml_backend_sched_moe_
     std::vector<size_t> entries;
     for (size_t i = 0; i < ring.size() && int(entries.size()) < want; ++i) if (ring[i].layer < 0) entries.push_back(i);
     if (entries.empty()) return 0;
-    const size_t bytes = ggml_nbytes(&t.device_ids);
     if (!f.prefetcher && !(f.prefetcher = ggml_backend_cuda_init(ggml_backend_cuda_get_device(gpu), nullptr, &f))) return 0;
     if (!f.steal_ready && !(f.steal_ready = ggml_backend_event_new(f.prefetcher))) return 0;
-    if (!ggml_backend_sched_moe_decode_buffer(f.steal_ids, sched->bufts[0], bytes) ||
-            !ggml_backend_sched_moe_decode_buffer(f.steal_host, ggml_backend_cuda_host_buffer_type(), 2 * bytes)) return 0;
     // Most rows first: each saves the most CPU work per upload. Ties: session popularity.
     const int experts = sched->moe_resident_n_expert;
     std::vector<std::pair<int, int>> rows; // (rows, expert)
@@ -848,8 +829,6 @@ static size_t resident_steal(ggml_backend_sched_t sched, ggml_backend_sched_moe_
     });
     // Retired entries' readers and promotion copies all precede router_ready.
     ggml_backend_event_wait(f.prefetcher, f.router_ready);
-    auto * host = static_cast<int32_t *>(ggml_backend_buffer_get_base(f.steal_host));
-    std::fill(host, host + k, -1);
     size_t stolen = 0;
     for (size_t j = 0; j < entries.size(); ++j) {
         const int e = rows[j].second;
@@ -865,23 +844,41 @@ static size_t resident_steal(ggml_backend_sched_t sched, ggml_backend_sched_moe_
                     static_cast<const uint8_t *>(bank->data) + size_t(e) * bank->nb[2], position * g.strides[b], bank->nb[2]);
             f.steal_bytes += bank->nb[2];
         }
-        r.layer = t.layer; r.expert = e; r.installed = false; r.used = true;
+        r.layer = t.layer; r.expert = e; r.used = true;
         for (int row = 0; row < k; ++row) if (f.cpu_ids[row] == e) {
-            f.cpu_ids[row] = -1; f.gpu_ids[row] = host[row] = int32_t(position); ++stolen;
+            f.cpu_ids[row] = -1; f.gpu_ids[row] = int32_t(position); ++stolen;
         }
         missing.erase(std::find(missing.begin(), missing.end(), e));
     }
     ggml_backend_event_record(f.steal_ready);
-    // Steal-only IDs for this pass; merged IDs for the CPU-row scatter. The hit
-    // pass already read device_ids: stream order makes the overwrite safe.
+    ++f.steal_layers; f.steal_experts += entries.size(); f.steal_rows += stolen;
+    return stolen;
+}
+
+// Second GPU pass over rows routed to ring entries (forecast hits, stolen
+// experts) with ring-only IDs, queued at the join. device_ids gets the merged
+// IDs for the CPU-row scatter; the hit pass already read device_ids, so stream
+// order makes the overwrite safe. Input and intermediate are private: the
+// graph may have reused the FFN's own by now (only its output stays live).
+// The pinned staging is reused per layer: the host synchronized on
+// router_ready, after the previous copies.
+static ggml_status resident_ring_pass(ggml_backend_sched_t sched, ggml_backend_sched_moe_ffn::task & t,
+        ggml_backend_t gpu, int k, const std::vector<ggml_backend_event_t> & waits) {
+    auto & f = *sched->moe_ffn;
+    const int slots = int(f.groups[t.group].slots.size());
+    const size_t bytes = ggml_nbytes(&t.device_ids);
+    auto * host = static_cast<int32_t *>(ggml_backend_buffer_get_base(f.steal_host));
+    for (int row = 0; row < k; ++row) host[row] = f.gpu_ids[row] >= slots ? f.gpu_ids[row] : -1;
     std::copy(f.gpu_ids.begin(), f.gpu_ids.end(), host + k);
     t.steal_ids = t.device_ids;
     ggml_backend_sched_moe_ffn_bind(t.steal_ids, f.steal_ids);
     ggml_backend_tensor_set_async(gpu, &t.steal_ids, host, 0, bytes);
+    t.steal_input = *t.up->src[2];
+    ggml_backend_sched_moe_ffn_bind(t.steal_input, f.steal_input);
+    ggml_backend_tensor_set_async(gpu, &t.steal_input, t.host_act.data, 0, ggml_nbytes(&t.host_act));
     ggml_backend_tensor_set_async(gpu, &t.device_ids, host + k, 0, bytes);
-    ggml_backend_event_wait(gpu, f.steal_ready);
-    ++f.steal_layers; f.steal_experts += entries.size(); f.steal_rows += stolen;
-    return stolen;
+    for (auto event : waits) ggml_backend_event_wait(gpu, event);
+    return resident_gpu_ffn(f, t, gpu, /*steal=*/true);
 }
 
 // Device join: one pinned word pair per scheduler, probed once with a gate that
@@ -945,6 +942,27 @@ static ggml_status resident_finish_ffn(ggml_backend_sched_t sched) {
     const bool cache = call.cache;
     const auto & missing = call.missing;
     const auto & protected_slots = call.protected_slots;
+    if (call.forecast && t.pregate_late && !call.pregate_queued) {
+        // The deferred region computed the forecast: read it before the result upload.
+        if (!f.pregate_ready) f.pregate_ready = ggml_backend_event_new(gpu);
+        if (f.pregate_ready) {
+            ggml_backend_tensor_get_async(gpu, t.pregate, ggml_backend_buffer_get_base(f.pregate_host), 0, ggml_nbytes(t.pregate));
+            ggml_backend_event_record(f.pregate_ready);
+            call.pregate_queued = true;
+        } else {
+            call.forecast = false;
+        }
+    }
+    if (call.ring_rows) {
+        // Queued at the join, not after routing: the deferred GPU work (shared
+        // expert, forecast) runs first instead of waiting behind the uploads,
+        // which steal sizing expects to finish before the CPU experts do.
+        auto * sample = f.tl && !call.gated ? &f.tl->samples[f.tl->index] : nullptr;
+        if (sample) { sample->has_wait = true; sample->record(sample->wait_begin, gpu); }
+        if (status == GGML_STATUS_SUCCESS) status = call.status = resident_ring_pass(sched, t, gpu, k, call.ring_waits);
+        if (sample) sample->record(sample->wait_end, gpu);
+        call.ring_rows = 0;
+    }
     if (call.gated && !call.published) {
         resident_publish_gated(f, t, gpu, gpu_count);
         return GGML_STATUS_SUCCESS;
@@ -966,6 +984,10 @@ static ggml_status resident_finish_ffn(ggml_backend_sched_t sched) {
         f.cpu_wait_us += elapsed;
         f.observe_cpu_cost(t.layer, tokens, cpu_count, double(elapsed), double(exposed),
                 sched->moe_resident_n_expert_used);
+        if (!f.cpu_experts.empty()) {
+            const double per = double(elapsed) / f.cpu_experts.size();
+            f.cpu_us_per_expert = f.cpu_us_per_expert > 0 ? 0.9 * f.cpu_us_per_expert + 0.1 * per : per;
+        }
         if (status == GGML_STATUS_SUCCESS) status = cpu_status;
         if (call.gated) {
             if (status == GGML_STATUS_SUCCESS && __atomic_load_n(&f.gate_words[1], __ATOMIC_ACQUIRE)) {
@@ -1002,8 +1024,19 @@ static ggml_status resident_finish_ffn(ggml_backend_sched_t sched) {
     call.owner = nullptr; // result is queued; future uploads use the stream fence
     // Start next-layer forecast DMA after the CPU join: it then overlaps the GPU
     // attention gap instead of competing with CPU experts for host DRAM.
-    if (cache && call.forecast)
+    if (cache && call.forecast) {
+        if (call.pregate_queued) {
+            const int64_t started = ggml_time_us();
+            ggml_backend_event_synchronize(f.pregate_ready);
+            f.pregate_wait_us += ggml_time_us() - started;
+        }
+        // Rank-major across verification tokens: every token's best guess first.
+        const auto * predicted = static_cast<const int32_t *>(ggml_backend_buffer_get_base(f.pregate_host));
+        const int ranks = int(t.pregate->ne[0]), rows = int(t.pregate->ne[1]);
+        f.prediction_experts.clear();
+        for (int r = 0; r < ranks; ++r) for (int j = 0; j < rows; ++j) f.prediction_experts.push_back(predicted[j * ranks + r]);
         resident_ring_prefetch(sched, t, gpu, f.prediction_experts.data(), int(f.prediction_experts.size()));
+    }
     f.ring_fence_ready = false; // a publication fence covers only its own layer
     const int64_t admission_started = ggml_time_us();
     if (cache) {
@@ -1067,8 +1100,7 @@ static ggml_status ggml_backend_sched_moe_new_compute(ggml_backend_sched_t sched
             ggml_backend_cuda_moe_event_ready(f.upload_ready)) {
         f.publish_upload();
     }
-    const auto ring_waits = cache && !f.rings.empty()
-            ? resident_ring_service(sched, t.layer, gpu) : std::vector<ggml_backend_event_t>{};
+    if (cache && !f.rings.empty()) resident_ring_service(sched, t.layer, gpu);
     if (cache && f.mapping_dirty) {
         const int64_t started = ggml_time_us();
         f.wait_io(); // mapping is a reusable asynchronous DMA source
@@ -1100,9 +1132,6 @@ static ggml_status ggml_backend_sched_moe_new_compute(ggml_backend_sched_t sched
             if (size_t(position) < g.slots.size()) {
                 g.slot_index.erase((uint64_t(t.layer) << 32) | uint32_t(e));
                 g.slots[position] = {};
-            } else if (t.group < f.rings.size() && size_t(position) - g.slots.size() < f.rings[t.group].size()) {
-                auto & r = f.rings[t.group][size_t(position) - g.slots.size()];
-                r.layer = r.expert = -1; r.installed = r.used = false;
             }
         }
         resident_mapping(sched, gpu, true);
@@ -1114,7 +1143,6 @@ static ggml_status ggml_backend_sched_moe_new_compute(ggml_backend_sched_t sched
     if (complete) {
         if (f.tl) f.tl->adjacent = false;
         // A fully resident layer needs neither host routing nor activation I/O.
-        for (auto event : ring_waits) ggml_backend_event_wait(gpu, event);
         ggml_backend_cuda_moe_route(gpu, t.up->src[3], device_map, &t.device_ids, experts);
         const int64_t started = ggml_time_us();
         const auto status = resident_gpu_ffn(f, t, gpu);
@@ -1152,14 +1180,16 @@ static ggml_status ggml_backend_sched_moe_new_compute(ggml_backend_sched_t sched
     const bool forecast = cache && !f.rings.empty() && t.pregate && t.pregate->buffer &&
             !ggml_backend_buffer_is_host(t.pregate->buffer) &&
             ggml_backend_sched_moe_decode_buffer(f.pregate_host, ggml_backend_cuda_host_buffer_type(), ggml_nbytes(t.pregate));
-    if (forecast) ggml_backend_tensor_get_async(gpu, t.pregate, ggml_backend_buffer_get_base(f.pregate_host), 0, ggml_nbytes(t.pregate));
+    // A forecast built before the FFN is read with the routing; a late one at the join.
+    if (forecast && !t.pregate_late)
+        ggml_backend_tensor_get_async(gpu, t.pregate, ggml_backend_buffer_get_base(f.pregate_host), 0, ggml_nbytes(t.pregate));
     ++f.fallback_routes;
     if (!f.tl && !sched->moe_resident_device_join && f.timeline_enabled())
         f.tl = std::make_unique<ggml_backend_sched_moe_ffn::timeline>();
     auto * tl = f.tl.get();
     auto * sample = tl ? &tl->samples[tl->index] : nullptr;
     if (sample) {
-        sample->has_wait = !ring_waits.empty();
+        sample->has_wait = false;
         sample->has_hits = false;
         sample->submitted = 0;
         // Readiness already fences this timed marker and the previous layer.
@@ -1174,11 +1204,6 @@ static ggml_status ggml_backend_sched_moe_new_compute(ggml_backend_sched_t sched
         ggml_backend_event_record(f.upload_fence);
         t.upload_fenced = true;
     }
-    // Router/activation copies and their event precede late forecast waits.
-    // CPU misses can run while the GPU waits for its own expert weights.
-    if (sample && sample->has_wait) sample->record(sample->wait_begin, gpu);
-    for (auto event : ring_waits) ggml_backend_event_wait(gpu, event);
-    if (sample && sample->has_wait) sample->record(sample->wait_end, gpu);
     // The readback event deliberately precedes cached-expert execution. Queue
     // GPU hits using the device lookup before blocking the host: CPU input
     // readiness must not wait for those hits to finish. Neither the lookup nor
@@ -1218,17 +1243,38 @@ static ggml_status ggml_backend_sched_moe_new_compute(ggml_backend_sched_t sched
     f.cpu_ids.assign(ids, ids + k); f.gpu_ids.assign(size_t(k), -1);
     std::vector<bool> protected_slots(g.slots.size(), false);
     std::vector<int> missing;
-    size_t cpu_count = 0, gpu_count = 0;
+    size_t cpu_count = 0, gpu_count = 0, ring_rows = 0;
+    // Ring rows need the pass-2 ID buffers; without them, forecasts stay unused.
+    const bool ring = cache && status == GGML_STATUS_SUCCESS && t.group < f.rings.size() &&
+            ggml_backend_sched_moe_decode_buffer(f.steal_ids, sched->bufts[0], ggml_nbytes(&t.device_ids)) &&
+            ggml_backend_sched_moe_decode_buffer(f.steal_host, ggml_backend_cuda_host_buffer_type(), 2 * ggml_nbytes(&t.device_ids)) &&
+            ggml_backend_sched_moe_decode_buffer(f.steal_input, sched->bufts[0], ggml_nbytes(t.up->src[2])) &&
+            ggml_backend_sched_moe_decode_buffer(f.steal_mid, sched->bufts[0], ggml_nbytes(t.up));
+    std::vector<size_t> forecasts; // this layer's ring entries holding current weights
+    if (ring) for (size_t i = 0; i < f.rings[t.group].size(); ++i) {
+        const auto & r = f.rings[t.group][i];
+        bool current = r.layer == t.layer && r.expert >= 0 && !r.used;
+        for (int b = 0; b < 3 && current; ++b) current = r.data[b] == (t.banks[b] ? t.banks[b]->data : nullptr);
+        if (current) forecasts.push_back(i);
+    }
+    std::vector<ggml_backend_event_t> ring_waits;
     for (int row = 0; row < k; ++row) {
         const int e = ids[row];
         if (e < 0 || e >= experts) { f.cpu_ids[row] = -1; continue; }
         const size_t i = size_t(t.layer) * experts + e;
         const int p = cache ? f.mapping[i] : -1;
-        if (p >= 0 && size_t(p) >= g.slots.size()) {
+        const auto fc = p < 0 ? std::find_if(forecasts.begin(), forecasts.end(),
+                [&](size_t j) { return f.rings[t.group][j].expert == e; }) : forecasts.end();
+        if (fc != forecasts.end()) {
             // Forecast hit in the ring; the entry is retired after this layer.
-            f.gpu_ids[row] = p; f.cpu_ids[row] = -1;
-            f.rings[t.group][size_t(p) - g.slots.size()].used = true;
-            ++gpu_count; ++f.hits; ++f.ring_hits;
+            auto & r = f.rings[t.group][*fc];
+            if (!r.used && r.ready) {
+                if (!ggml_backend_cuda_moe_event_ready(r.ready)) ++f.ring_late;
+                ring_waits.push_back(r.ready);
+            }
+            r.used = true;
+            f.gpu_ids[row] = int32_t(g.slots.size() + *fc); f.cpu_ids[row] = -1;
+            ++gpu_count; ++ring_rows; ++f.hits; ++f.ring_hits;
         } else if (p >= 0) {
             f.gpu_ids[row] = p; f.cpu_ids[row] = -1; protected_slots[p] = true;
             if (g.slots[p].predicted) { ++f.prediction_used; g.slots[p].predicted = false; }
@@ -1240,15 +1286,13 @@ static ggml_status ggml_backend_sched_moe_new_compute(ggml_backend_sched_t sched
             if (std::find(missing.begin(), missing.end(), e) == missing.end()) missing.push_back(e);
         }
     }
-    if (cache && sched->moe_resident_steal && status == GGML_STATUS_SUCCESS && !missing.empty()) {
-        const int64_t started = ggml_time_us();
+    if (ring && sched->moe_resident_steal && !missing.empty()) {
         if (const size_t stolen = resident_steal(sched, t, gpu, k, missing)) {
-            cpu_count -= stolen; gpu_count += stolen;
-            status = resident_gpu_ffn(f, t, gpu, /*steal=*/true);
-            if (status != GGML_STATUS_SUCCESS) { ggml_backend_synchronize(gpu); return status; }
+            cpu_count -= stolen; gpu_count += stolen; ring_rows += stolen;
+            ring_waits.push_back(f.steal_ready);
         }
-        f.gpu_enqueue_us += ggml_time_us() - started;
     }
+
     t.route_gpu = f.gpu_ids;
     f.activation_bytes += ggml_nbytes(&t.host_act);
     if (!gpu_count) ++f.cpu_only_layers;
@@ -1309,26 +1353,25 @@ static ggml_status ggml_backend_sched_moe_new_compute(ggml_backend_sched_t sched
         f.recent_popularity[i] = f.recent_score(t.layer, e, experts) + 1;
         f.observed_at[i] = f.policy_clock;
     }
-    // Submit only optional future-layer replacement here. Its old-reader
-    // fence precedes current GPU hits, which remain protected; DMA may overlap this CPU job
-    // and subsequently queued shared work. Current hits remain protected.
-    if (forecast) {
-        // Rank-major across verification tokens: every token's best guess first.
-        const auto * predicted = static_cast<const int32_t *>(ggml_backend_buffer_get_base(f.pregate_host));
-        const int ranks = int(t.pregate->ne[0]), rows = int(t.pregate->ne[1]);
-        f.prediction_experts.clear();
-        for (int r = 0; r < ranks; ++r) for (int j = 0; j < rows; ++j) f.prediction_experts.push_back(predicted[j * ranks + r]);
-    } else if (cpu_work && cache) {
+    // A late forecast runs in the deferred region, so it exists only if this
+    // layer defers its join. Without a forecast, submit only optional
+    // future-layer replacement here. Its old-reader fence precedes current GPU
+    // hits, which remain protected; DMA may overlap this CPU job and
+    // subsequently queued shared work.
+    const bool defer = status == GGML_STATUS_SUCCESS && cpu_work && t.allow_defer;
+    const bool use_forecast = forecast && (!t.pregate_late || defer);
+    if (!use_forecast && cpu_work && cache) {
         resident_prefetch_prediction(sched, gpu, t.step, &t, &protected_slots, cpu_started);
     }
     auto & call = f.in_flight;
     call.owner = &t; call.gpu = gpu; call.tokens = tokens; call.k = k;
     call.cpu_count = cpu_count; call.gpu_count = gpu_count;
     call.cpu_started = cpu_started; call.host_started = host_started; call.status = status;
-    call.cache = cache; call.forecast = forecast;
+    call.cache = cache; call.forecast = use_forecast; call.pregate_queued = false;
+    call.ring_rows = ring_rows; call.ring_waits = std::move(ring_waits);
     call.gated = cpu_work && t.gate_value != 0; call.published = false;
     call.missing = std::move(missing); call.protected_slots = std::move(protected_slots);
-    if (status == GGML_STATUS_SUCCESS && cpu_work && t.allow_defer) {
+    if (defer) {
         ++f.deferred_layers;
         return GGML_STATUS_SUCCESS; // publish at the marked first dependent split
     }

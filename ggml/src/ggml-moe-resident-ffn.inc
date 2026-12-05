@@ -260,7 +260,7 @@ auto note = [sched](int why) { ++sched->moe_ffn_reject_n[why]; };
         }
         auto & t = *slot_task;
         t.layer = layer; t.step = int(order.size()); t.group = group; t.up = up; t.down = down;
-        t.join = nullptr; t.allow_defer = false; t.next = nullptr; t.pregate = nullptr;
+        t.join = nullptr; t.allow_defer = false; t.next = nullptr; t.pregate = nullptr; t.pregate_late = false;
         if (size_t(layer) >= f.layer_last_step.size()) f.layer_last_step.resize(size_t(layer) + 1, -1);
         f.layer_last_step[layer] = t.step;
         if (predecessor) predecessor->next = &t;
@@ -295,6 +295,7 @@ auto note = [sched](int why) { ++sched->moe_ffn_reject_n[why]; };
                 if (p.node->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] != nt.layer ||
                         p.node->ne[1] != task->up->src[2]->ne[2]) continue;
                 task->pregate = p.node;
+                task->pregate_late = p.index > order[k].up;
                 break;
             }
             if (!task->pregate) continue;

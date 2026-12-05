@@ -1,4 +1,5 @@
 #include "../llama-build-context.h"
+#include "ggml-moe-resident-control.h"
 #include "../llama-model.h"
 #include "../llama-context.h"
 #include "../llama-delta-net.h"
@@ -87,6 +88,43 @@ static ggml_tensor * qwen4exp_hc_combine(
     cb(cur, "hc_combine", il);
 
     return cur;
+}
+
+// Opt-in residency forecast (--moe-resident-prefetch): the next layer's router
+// on the next layer's FFN mixer applied to the current residual streams (this
+// layer's FFN output and the next attention are not known yet). The scheduler
+// uploads predicted misses after this layer's CPU join; the IDs never enter
+// math. The std MoE builder cannot build it: the HC mixer replaces ffn_norm.
+// Returns the unexpanded forecast for llm_build_std_moe_ffn, or nullptr.
+static ggml_tensor * qwen4exp_forecast(
+        ggml_context        * ctx0,
+        llama_context       & lctx,
+        ggml_cgraph         * gf,
+        const llama_hparams & hparams,
+        ggml_tensor         * res_hc,    // residual streams after this layer's attention
+        int32_t               n_embd,
+        int                   il,
+        const llm_build_cb  & cb) {
+    const auto & model = lctx.model;
+    const int n_target = int(hparams.n_layer) - int(hparams.nextn_predict_layers);
+    if (lctx.cparams.moe_resident_prefetch <= 0 || il < 0 || il + 1 >= n_target) return nullptr;
+    const int64_t nt = res_hc->ne[2];
+    if (res_hc->type != GGML_TYPE_F32 || nt < 1 || nt > 4) return nullptr;
+    const auto & next = model.layers[il + 1];
+    const int n_expert = int(hparams.n_expert), n_expert_used = int(hparams.n_expert_used);
+    if (!next.ffn_gate_inp || next.ffn_gate_inp->extra || next.ffn_gate_inp->ne[0] != n_embd ||
+            next.ffn_gate_inp->ne[1] != n_expert || !ggml_moe_resident_prefetch_supported(
+                next.ffn_up_gate_exps ? next.ffn_up_gate_exps : next.ffn_up_exps,
+                next.ffn_up_gate_exps ? nullptr : next.ffn_gate_exps, next.ffn_down_exps)) return nullptr;
+    ggml_tensor * x = qwen4exp_hc_mix(ctx0, lctx, gf, hparams, res_hc, next.hc_ffn_norm, next.hc_ffn_down,
+            next.hc_ffn_up, nullptr, nullptr, n_embd, il, cb);
+    x = ggml_reshape_2d(ctx0, x, n_embd, nt);
+    auto * pred = ggml_cont(ctx0, ggml_top_k(ctx0, ggml_mul_mat(ctx0, next.ffn_gate_inp, x), n_expert_used));
+    pred->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = GGML_MOE_RESIDENT_PREGATE;
+    pred->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] = (int32_t) hparams.phys_layer((uint32_t) (il + 1));
+    ggml_set_output(pred);
+    cb(pred, "ffn_moe_pregate", il);
+    return pred;
 }
 
 //   out[c, t] = sum_k w[k, c] * x[c, t - (K-1-k)*dilation]
@@ -720,7 +758,8 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 LLM_FFN_SILU, true, false, 0.0f,
                 LLM_EXPERT_GATING_FUNC_SOFTMAX,
                 LLM_FFN_SILU, cb, il, gf, /* add_input */ false, model.layers[il].ffn_up_gate_exps, nullptr,
-                model.layers[il].ffn_gate_inp_shexp);
+                model.layers[il].ffn_gate_inp_shexp, nullptr,
+                is_mtp ? nullptr : qwen4exp_forecast(ctx0, lctx, gf, hparams, res_hc, n_embd, il, cb));
 
         res_hc = qwen4exp_hc_combine(ctx0, hparams, res_hc, cur, inject, n_embd, il, cb);
         res_hc = lctx.cvec.apply_to(ctx0, res_hc, il);
