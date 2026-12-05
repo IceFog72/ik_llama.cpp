@@ -513,12 +513,13 @@ struct gpt_params {
     bool scheduler_async   = false; // if true, in split mode graph the scheduler will use multiple threads to evaluate the graph
     int  fused_delta_net   = 0;     // use fused delta-net if number of tokens in the batch is less than this value
     bool has_mtp           = false; // enable MTP if supported by the model
-    int32_t loop_start      = 0;    // runtime layer loop start (inclusive, qwen35moe)
-    int32_t loop_end        = 0;    // runtime layer loop end (exclusive, qwen35moe)
+    int32_t loop_start      = 0;    // runtime layer loop start (inclusive, qwen35moe/qwen4exp)
+    int32_t loop_end        = 0;    // runtime layer loop end (exclusive)
     int32_t n_loops         = 1;    // number of passes over [loop_start, loop_end)
     float   loop_cd_omega   = 0.0f; // LoopCD-Hidden exit extrapolation weight (0 = off)
     float   loop_anchor     = 0.0f; // loop-entry anchor blend at non-final pass ends (0 = off)
     float   loop_delta_scale = 1.0f;// residual delta scale inside looped layers (1 = off)
+    std::string loop_adapter;       // qwen4exp loop bridge modules GGUF (empty = off)
 
     std::string cache_type_k = "f16"; // KV cache data type for the K
     std::string cache_type_v = "f16"; // KV cache data type for the V

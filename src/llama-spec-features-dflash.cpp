@@ -640,6 +640,11 @@ bool llama_set_dflash_capture_layers(
     if (ctx == nullptr || layer_ids == nullptr || n_layers <= 0) {
         return false;
     }
+    // the draft names physical blocks; --loop-layers renumbers them
+    if (ctx->model.arch == LLM_ARCH_QWEN4EXP && ctx->model.hparams.n_loops > 1) {
+        LLAMA_LOG_ERROR("%s: DFlash drafts are not supported with --loop-layers on qwen4exp\n", __func__);
+        return false;
+    }
 
     if (ctx->dflash.capture && ctx->dflash.capture->readback_pending) {
         llama_synchronize(ctx);

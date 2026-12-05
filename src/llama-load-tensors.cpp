@@ -738,6 +738,9 @@ static void expand_looped_layers(llama_model & model) {
     const auto orig_recurrent   = hparams.recurrent_layer_arr;
     const auto orig_rope_dim    = hparams.rope_dim_per_layer;
     const auto orig_rope_freq   = hparams.rope_freq_base_per_layer;
+    const auto orig_ratios      = hparams.dsv4_compress_ratios;
+    const auto orig_idx_full    = hparams.indexer_is_full;
+    const auto orig_ple         = hparams.ple_layer_arr;
 
     model.layers.resize(n_new);
     if (!orig_buft.empty()) {
@@ -763,6 +766,9 @@ static void expand_looped_layers(llama_model & model) {
         hparams.recurrent_layer_arr[dst]      = orig_recurrent[src];
         hparams.rope_dim_per_layer[dst]       = orig_rope_dim[src];
         hparams.rope_freq_base_per_layer[dst] = orig_rope_freq[src];
+        hparams.dsv4_compress_ratios[dst]     = orig_ratios[src];
+        hparams.indexer_is_full[dst]          = orig_idx_full[src];
+        hparams.ple_layer_arr[dst]            = orig_ple[src];
     };
     for (uint32_t il = 0; il < n_all; ++il) {
         const uint32_t ip = hparams.phys_layer(il);
@@ -2501,10 +2507,12 @@ bool create_tensors_helper::create_qwen4exp_tensors(const LLM_TN & tn) {
             layer.ssm_out    = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_OUT,    "weight", i), {value_dim, n_embd}, lf);
         }
 
+        // dense Qwen4 checkpoints carry a plain SwiGLU FFN and no shared expert
         if (n_expert == 0) {
-            layer.ffn_gate = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, lf);
-            layer.ffn_up   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, lf);
-            layer.ffn_down = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, lf);
+            const int64_t n_ff_il = hparams.n_ff(i);
+            layer.ffn_gate = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff_il}, lf);
+            layer.ffn_up   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff_il}, lf);
+            layer.ffn_down = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff_il, n_embd}, lf);
             continue;
         }
 
@@ -2621,6 +2629,8 @@ bool create_tensors_helper::create_qwen4exp_tensors(const LLM_TN & tn) {
             }
         }
     }
+
+    expand_looped_layers(model);
 
     return use_mmap_buffer;
 }

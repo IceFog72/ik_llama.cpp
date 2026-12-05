@@ -464,13 +464,14 @@ extern "C" {
         enum llama_nvfp4_precision nvfp4_precision;
         enum llama_fp8_precision fp8_precision;
 
-        // runtime layer looping (qwen35moe): repeat physical layers [loop_start, loop_end) n_loops times
+        // runtime layer looping (qwen35moe, qwen4exp): repeat physical layers [loop_start, loop_end) n_loops times
         int32_t loop_start;
         int32_t loop_end;
         int32_t n_loops;
         float   loop_cd_omega;
         float   loop_anchor;      // 0 = off; blend loop-entry hidden state at non-final pass ends
         float   loop_delta_scale; // 1 = off; scale residual update inside looped layers
+        const char * loop_adapter; // qwen4exp: GGUF with trained loop bridge modules (NULL = off)
 
         // qwen4exp n-gram table read from the file through a row cache of this many MiB (Linux; 0 = off, implies defer_ple)
         int32_t engram_cache_mib;

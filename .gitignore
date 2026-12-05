@@ -169,3 +169,4 @@ examples/ft-bench-bw/
 bench_baseline.sh
 .skills/benchmarks/
 .repowise/
+.skills/handoffs/

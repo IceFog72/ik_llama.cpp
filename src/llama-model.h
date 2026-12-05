@@ -566,6 +566,23 @@ struct llama_hadamard_transform {
     }
 };
 
+// --loop-adapter: trained bridge modules of a looped qwen4exp. Gates are folded
+// per extra pass at load, index 0 is the second pass. Wide tensors are [n_embd, hc].
+struct llama_loop_adapter {
+    struct mixer {
+        ggml_tensor * a = nullptr;    // [hc*n_embd, rank]
+        ggml_tensor * b = nullptr;    // [rank, hc*n_embd]
+        ggml_tensor * norm = nullptr;
+        std::vector<ggml_tensor *> g, dk;
+    };
+    ggml_tensor * entry_a = nullptr;  // [2*hc*n_embd, rank]
+    ggml_tensor * entry_b = nullptr;  // [rank, hc*n_embd]
+    ggml_tensor * norm_s = nullptr;
+    ggml_tensor * norm_a = nullptr;
+    std::vector<ggml_tensor *> gs, gm;
+    std::vector<mixer> mixers;        // one slot per looped layer, a == nullptr when absent
+};
+
 struct llama_model {
     e_model     type  = MODEL_UNKNOWN;
     llm_arch    arch  = LLM_ARCH_UNKNOWN;
@@ -732,6 +749,8 @@ struct llama_model {
     // --engram-cache / --engram-prefetch reader for tok_embd_per_layer; null when both are off.
     // Declared after mappings, so it stops its threads before the mappings are unmapped.
     std::unique_ptr<llama_engram_reader> engram;
+
+    std::unique_ptr<llama_loop_adapter> loop_adapter;
 
     ~llama_model();
 

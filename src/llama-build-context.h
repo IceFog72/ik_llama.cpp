@@ -91,6 +91,10 @@ struct mla_pp_params {
     bool force_flash_f32 = false;
 };
 
+// --loop-layers: a repeat pass reads host expert banks through its own tensor, so
+// ggml_gallocr can free one pass's GPU staging copy before the next pass needs it.
+ggml_tensor * llm_alias_host_weight(ggml_context * ctx, ggml_tensor * t);
+
 struct llm_build_context {
     const llama_model    & model;
           llama_context  & lctx;

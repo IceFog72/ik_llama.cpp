@@ -2163,6 +2163,11 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         }
         return true;
     }
+    if (arg == "--loop-adapter") {
+        CHECK_ARG
+        params.loop_adapter = argv[i];
+        return true;
+    }
     if (arg == "--loop-anchor") {
         CHECK_ARG
         try {
@@ -3829,10 +3834,11 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-ctv-first, --cache-type-v-first TYPE,N", "KV cache data type for the first N layers of V (default: %s,-1)", params.type_v_first.c_str() });
     options.push_back({ "*",           "-ctv-last,  --cache-type-v-last  TYPE,N", "KV cache data type for the last N layers of V  (default: %s,-1)", params.type_v_last.c_str() });
     options.push_back({ "*",           "-mtprot, --mtp-requantize-output-tensor type", "Use output requantized to type for MTP (default: %s)", params.extra_output_type.c_str() });
-    options.push_back({ "*",           "       --loop-layers START-END:COUNT", "qwen35moe: repeat physical layers [START, END) COUNT times (default: off)" });
+    options.push_back({ "*",           "       --loop-layers START-END:COUNT", "qwen35moe, qwen4exp: repeat physical layers [START, END) COUNT times (default: off)" });
+    options.push_back({ "*",           "       --loop-adapter FNAME", "qwen4exp: trained loop bridge modules GGUF (see convert_loop_adapter_to_gguf.py; default: off)" });
     options.push_back({ "*",           "       --loop-anchor FLOAT", "blend loop-entry hidden state at non-final pass ends: (1-a)*h + a*h_enter (0 = off, default: %.2f)", (double)params.loop_anchor });
     options.push_back({ "*",           "       --loop-delta-scale FLOAT", "scale residual updates inside looped layers: h + s*(f(h)-h) (1 = off, default: %.2f)", (double)params.loop_delta_scale });
-    options.push_back({ "*",           "       --loop-cd-omega FLOAT", "LoopCD-Hidden exit extrapolation weight when looping (default: %.2f)", (double)params.loop_cd_omega });
+    options.push_back({ "*",           "       --loop-cd-omega FLOAT", "LoopCD-Hidden exit extrapolation weight when looping; qwen4exp extrapolates from the first pass and keeps the RMS (default: %.2f)", (double)params.loop_cd_omega });
     options.push_back({ "*",           "-ctkd, --cache-type-k-draft TYPE", "KV cache data type for K for the draft model" });
     options.push_back({ "*",           "-ctvd, --cache-type-v-draft TYPE", "KV cache data type for V for the draft model" });
 
@@ -4986,6 +4992,7 @@ struct llama_model_params common_model_params_to_llama(const gpt_params & params
     mparams.loop_anchor      = params.loop_anchor;
     mparams.loop_delta_scale = params.loop_delta_scale;
     mparams.loop_cd_omega    = params.loop_cd_omega;
+    mparams.loop_adapter     = params.loop_adapter.empty() ? nullptr : params.loop_adapter.c_str();
     mparams.flash_attn      = params.flash_attn;
     mparams.defer_experts   = params.defer_experts;
     mparams.defer_ple       = params.defer_ple;

@@ -4587,3 +4587,15 @@ ggml_tensor * llama_control_vector::apply_to_reduce(ggml_context * ctx, ggml_ten
     }
     return nullptr;
 }
+
+ggml_tensor * llm_alias_host_weight(ggml_context * ctx, ggml_tensor * t) {
+    if (!t || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) return t;
+    ggml_tensor * a = ggml_view_tensor(ctx, t);
+    a->op       = GGML_OP_NONE;
+    a->view_src = nullptr;
+    a->buffer   = t->buffer;
+    a->data     = t->data;
+    a->extra    = t->extra;
+    ggml_set_name(a, t->name);
+    return a;
+}

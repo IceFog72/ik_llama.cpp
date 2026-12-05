@@ -5931,6 +5931,134 @@ static void llama_model_init_engram(llama_model_loader & ml, llama_model & model
 }
 
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
+// --loop-adapter: read the bridge modules written by convert_loop_adapter_to_gguf.py,
+// fold the per-pass gates and place everything next to the first looped layer.
+static void llama_load_loop_adapter(llama_model & model, const char * path) {
+    const auto & hp = model.hparams;
+    ggml_context * data = nullptr;
+    gguf_init_params ip = { /*.no_alloc =*/ false, /*.ctx =*/ &data };
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(gguf_init_from_file(path, ip), &gguf_free);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> data_guard(data, &ggml_free);
+    if (!gguf || !data) {
+        throw std::runtime_error(format("--loop-adapter: cannot read %s", path));
+    }
+    auto u32 = [&](const char * key) {
+        const int id = gguf_find_key(gguf.get(), key);
+        if (id < 0 || gguf_get_kv_type(gguf.get(), id) != GGUF_TYPE_UINT32) {
+            throw std::runtime_error(format("--loop-adapter: %s has no %s", path, key));
+        }
+        return gguf_get_val_u32(gguf.get(), id);
+    };
+    const uint32_t start = u32("loop_adapter.core_start"), end = u32("loop_adapter.core_end");
+    const uint32_t hc = u32("loop_adapter.hc_count"), n_embd = u32("loop_adapter.hidden_size");
+    const uint32_t trained = u32("loop_adapter.max_trained_passes");
+    if (start != hp.loop_start || end != hp.loop_end) {
+        throw std::runtime_error(format("--loop-adapter was trained for --loop-layers %u-%u, got %u-%u",
+                    start, end, hp.loop_start, hp.loop_end));
+    }
+    if (hc != hp.dsv4_hc_mult || n_embd != hp.n_embd || trained < 2) {
+        throw std::runtime_error("--loop-adapter does not match this model's hidden size");
+    }
+    if (hp.n_loops > trained) {
+        LLAMA_LOG_WARN("%s: --loop-adapter was trained for up to %u passes, running %u\n", __func__, trained, hp.n_loops);
+    }
+    const int64_t wide = int64_t(hc) * n_embd;
+
+    // exact shape: a transposed matrix has the right element count and wrong values
+    auto find = [&](const std::string & name, int64_t ne0, int64_t ne1) {
+        ggml_tensor * t = ggml_get_tensor(data, name.c_str());
+        if (!t || t->type != GGML_TYPE_F32 || t->ne[0] != ne0 || t->ne[1] != ne1 || t->ne[2] != 1 || t->ne[3] != 1) {
+            throw std::runtime_error(format("--loop-adapter: tensor %s is missing or has the wrong shape", name.c_str()));
+        }
+        const float * v = (const float *) t->data;
+        if (!std::all_of(v, v + ne0 * ne1, [](float x) { return std::isfinite(x); })) {
+            throw std::runtime_error(format("--loop-adapter: tensor %s has non-finite values", name.c_str()));
+        }
+        return t;
+    };
+
+    // headers: entry (4 + 2 gates per pass), then per looped layer a possible mixer (3 + 2 gates per pass)
+    const size_t extra_passes = hp.n_loops - 1;
+    const size_t n_headers = 4 + 2 * extra_passes + size_t(end - start) * (3 + 2 * extra_passes);
+    ggml_init_params cp = { ggml_tensor_overhead() * n_headers, nullptr, true };
+    ggml_context * ctx = ggml_init(cp);
+    if (!ctx) throw std::runtime_error("--loop-adapter: context allocation failed");
+    model.ctxs.push_back(ctx);
+
+    std::vector<std::pair<ggml_tensor *, std::vector<float>>> staged;
+    auto add = [&](int64_t ne0, int64_t ne1, std::vector<float> values, const std::string & name) {
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+        ggml_set_name(t, name.c_str());
+        staged.emplace_back(t, std::move(values));
+        return t;
+    };
+    auto copy = [&](const std::string & name, int64_t ne0, int64_t ne1) {
+        const float * src = (const float *) find(name, ne0, ne1)->data;
+        return add(ne0, ne1, std::vector<float>(src, src + ne0 * ne1), "loop_adapter." + name);
+    };
+    // a per-stream norm is stored flat and used as [n_embd, hc]
+    auto copy_norm = [&](const std::string & name) {
+        const float * src = (const float *) find(name, wide, 1)->data;
+        return add(n_embd, hc, std::vector<float>(src, src + wide), "loop_adapter." + name);
+    };
+    // base + pass row + remaining-passes row, then tanh. Rows past the trained depth repeat the last one.
+    auto fold = [&](const std::string & base, const std::string & by_pass, const std::string & by_rem, uint32_t pass) {
+        ggml_tensor * p = ggml_get_tensor(data, by_pass.c_str());
+        const int64_t slots = p ? p->ne[1] : 0;
+        if (slots < 1) throw std::runtime_error(format("--loop-adapter: tensor %s is missing", by_pass.c_str()));
+        const int64_t cap = std::min<int64_t>(slots - 1, trained - 2);
+        const int64_t pi = std::min<int64_t>(pass - 1, cap);
+        const int64_t ri = std::min<int64_t>(hp.n_loops - 1 - pass, cap);
+        const float * b  = (const float *) find(base, wide, 1)->data;
+        const float * dp = (const float *) find(by_pass, wide, slots)->data + pi * wide;
+        const float * dr = (const float *) find(by_rem, wide, slots)->data + ri * wide;
+        std::vector<float> out(wide);
+        for (int64_t i = 0; i < wide; ++i) out[i] = std::tanh(b[i] + dp[i] + dr[i]);
+        return add(n_embd, hc, std::move(out), format("loop_adapter.%s.%u", base.c_str(), pass));
+    };
+
+    auto adapter = std::make_unique<llama_loop_adapter>();
+    const ggml_tensor * entry_b = ggml_get_tensor(data, "workspace_entry.entry_b");
+    if (!entry_b || entry_b->ne[1] != wide) throw std::runtime_error("--loop-adapter: workspace entry is missing or has the wrong size");
+    const int64_t rank = entry_b->ne[0];
+    adapter->entry_a = copy("workspace_entry.entry_a", 2 * wide, rank);
+    adapter->entry_b = copy("workspace_entry.entry_b", rank, wide);
+    adapter->norm_s  = copy_norm("workspace_entry.norm_s.weight");
+    adapter->norm_a  = copy_norm("workspace_entry.norm_a.weight");
+    for (uint32_t pass = 1; pass < hp.n_loops; ++pass) {
+        adapter->gs.push_back(fold("workspace_entry.g_state_base", "workspace_entry.g_state_pass", "workspace_entry.g_state_rem", pass));
+        adapter->gm.push_back(fold("workspace_entry.g_mix_base", "workspace_entry.g_mix_pass", "workspace_entry.g_mix_rem", pass));
+    }
+    adapter->mixers.resize(end - start);
+    int n_mixers = 0;
+    for (uint32_t step = 0; step < end - start; ++step) {
+        const std::string p = format("core_steps.%u.mixer.", step);
+        if (!ggml_get_tensor(data, (p + "gamma").c_str())) continue;
+        auto & m = adapter->mixers[step];
+        m.a    = copy(p + "mix_a", wide, rank);
+        m.b    = copy(p + "mix_b", rank, wide);
+        m.norm = copy_norm(p + "norm.weight");
+        for (uint32_t pass = 1; pass < hp.n_loops; ++pass) {
+            m.g.push_back(fold(p + "gamma", p + "gamma_pass", p + "gamma_rem", pass));
+            m.dk.push_back(fold(p + "delta_kappa", p + "dkappa_pass", p + "dkappa_rem", pass));
+        }
+        ++n_mixers;
+    }
+
+    ggml_tensor * anchor = model.layers[hp.loop_start].hc_ffn_norm;
+    GGML_ASSERT(anchor && anchor->buffer);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_buffer_get_type(anchor->buffer));
+    if (!buf) throw std::runtime_error("--loop-adapter: weight buffer allocation failed");
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    model.bufs.push_back(buf);
+    for (auto & [t, values] : staged) {
+        ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+    }
+    LLAMA_LOG_INFO("%s: loop adapter %s: entry gate + %d mixers, %.1f MiB on %s\n", __func__, path, n_mixers,
+            ggml_backend_buffer_get_size(buf) / 1048576.0, ggml_backend_buffer_name(buf));
+    model.loop_adapter = std::move(adapter);
+}
+
 static int llama_model_load(const std::string & fname, llama_model & model, llama_model_params & params) {
     try {
         llama_model_loader ml(fname, params.ncmoe, params.use_mmap, params.check_tensors,
@@ -5968,9 +6096,12 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
         if ((params.loop_anchor > 0.0f || params.loop_delta_scale != 1.0f || params.loop_cd_omega != 0.0f) && params.n_loops < 2) {
             throw std::runtime_error("--loop-anchor, --loop-delta-scale, and --loop-cd-omega require --loop-layers with COUNT >= 2");
         }
+        if (params.loop_adapter && (params.n_loops < 2 || model.arch != LLM_ARCH_QWEN4EXP)) {
+            throw std::runtime_error("--loop-adapter requires a qwen4exp model and --loop-layers with COUNT >= 2");
+        }
         if (params.n_loops > 1) {
-            if (model.arch != LLM_ARCH_QWEN35MOE) {
-                throw std::runtime_error("--loop-layers is currently only supported for qwen35moe models");
+            if (model.arch != LLM_ARCH_QWEN35MOE && model.arch != LLM_ARCH_QWEN4EXP) {
+                throw std::runtime_error("--loop-layers is currently only supported for qwen35moe and qwen4exp models");
             }
             auto & hp = model.hparams;
             const uint32_t nextn  = hp.nextn_predict_layers;
@@ -5987,6 +6118,11 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
                 throw std::runtime_error(format("--loop-layers expands to %llu layers, exceeding LLAMA_MAX_LAYERS (%d)",
                         (unsigned long long) (total_main + nextn), LLAMA_MAX_LAYERS));
             }
+            for (uint32_t il = (uint32_t) params.loop_start; il < (uint32_t) params.loop_end; ++il) {
+                if (hp.is_ple(il)) {
+                    throw std::runtime_error(format("--loop-layers cannot repeat the n-gram (PLE) layer %u", il));
+                }
+            }
             if (region % 4 != 0) {
                 LLAMA_LOG_WARN("%s: --loop-layers span %u is not a multiple of 4; DeltaNet/FullAttn cadence shifts at loop seam\n",
                         __func__, region);
@@ -6001,7 +6137,7 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             hp.n_layer_all          = (uint32_t) total_main;
             hp.skip_loop_final_norm = true;
             hp.loop_tail_sparse     = false;
-            LLAMA_LOG_INFO("%s: qwen35moe runtime loop: physical [%u, %u) x %u -> %u logical main layers (+%u MTP), anchor=%.3f, delta_scale=%.3f, LoopCD omega=%.3f\n",
+            LLAMA_LOG_INFO("%s: runtime loop: physical [%u, %u) x %u -> %u logical main layers (+%u MTP), anchor=%.3f, delta_scale=%.3f, LoopCD omega=%.3f\n",
                     __func__, hp.loop_start, hp.loop_end, hp.n_loops, hp.n_layer_all, nextn, hp.loop_anchor, hp.loop_delta_scale, hp.loop_cd_omega);
         }
         if (model.arch == LLM_ARCH_OPENPANGU) {
@@ -6062,6 +6198,10 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             params.progress_callback, params.progress_callback_user_data
         )) {
             return -2;
+        }
+
+        if (params.loop_adapter && !params.vocab_only) {
+            llama_load_loop_adapter(model, params.loop_adapter);
         }
 
         const enum llama_mtp_package mtp_package = llama_model_mtp_package(&model);
@@ -8142,17 +8282,20 @@ static bool llama_adapt_resident_workspace(llama_context & lctx, uint32_t demand
     if (prefill && root->cparams.moe_resident_ubatch_auto) {
         const uint32_t first = (small + 511) / 512;
         uint32_t best = 0;
+        size_t bytes = 0;
         // Check descending: graph shapes/kernel choices need not be monotonic.
         for (uint32_t units = std::min(root->cparams.n_ubatch / 512, demand_units); units >= first; --units) {
-            size_t bytes = 0;
             if (!measure(units * 512, bytes)) return false;
             if (bytes <= usable) { best = units; break; }
         }
-        if (!best) {
-            LLAMA_LOG_ERROR("%s: no automatic prefill workspace fits with CUDA headroom; reduce -b, context, or other GPU allocations\n", __func__);
-            return false;
+        if (best) {
+            chosen = best * 512;
+        } else {
+            // slow, but the request still runs
+            LLAMA_LOG_WARN("%s: no automatic prefill workspace fits (smallest needs %zu MiB, %zu usable of %zu free); "
+                    "reading the prompt with ubatch %u. Free GPU memory for faster prefill.\n", __func__,
+                    bytes / 1048576, usable / 1048576, free_bytes / 1048576, small);
         }
-        chosen = best * 512;
     } else if (prefill) {
         chosen = uint32_t(std::min<uint64_t>(root->cparams.n_ubatch, uint64_t(demand_units) * 512));
         for (;;) {
@@ -9760,6 +9903,7 @@ struct llama_model_params llama_model_default_params() {
         /*.loop_cd_omega               =*/ 0.0f,
         /*.loop_anchor                 =*/ 0.0f,
         /*.loop_delta_scale            =*/ 1.0f,
+        /*.loop_adapter                =*/ nullptr,
         /*.engram_cache_mib            =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.use_mmap                    =*/ true,

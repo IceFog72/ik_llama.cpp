@@ -51,20 +51,6 @@ ggml_cgraph * llm_build_context::build_qwen35moe() {
         ggml_tensor * loop_anchor_in = nullptr;
         const bool use_delta_scale = is_looped && hparams.loop_delta_scale != 1.0f;
 
-        // Break cross-pass ggml_gallocr liveness on host-resident MoE expert weights
-        // so repeated passes reuse one GPU staging slot instead of pinning all passes at once.
-        auto alias_host_weight = [&](ggml_tensor * t) -> ggml_tensor * {
-            if (!t || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) return t;
-            ggml_tensor * a = ggml_view_tensor(ctx0, t);
-            a->op       = GGML_OP_NONE;
-            a->view_src = nullptr;
-            a->buffer   = t->buffer;
-            a->data     = t->data;
-            a->extra    = t->extra;
-            ggml_set_name(a, t->name);
-            return a;
-        };
-
         for (int il = 0; il < n_transformer_layers; ++il) {
             if (use_anchor && il == (int) hparams.loop_start) {
                 loop_anchor_in = inpL;
@@ -81,7 +67,7 @@ ggml_cgraph * llm_build_context::build_qwen35moe() {
             const bool is_repeat_pass = is_looped &&
                     il >= (int) hparams.loop_end &&
                     il < loop_total_end;
-            auto w = [&](ggml_tensor * t) { return is_repeat_pass ? alias_host_weight(t) : t; };
+            auto w = [&](ggml_tensor * t) { return is_repeat_pass ? llm_alias_host_weight(ctx0, t) : t; };
             cur = llm_build_std_moe_ffn(ctx0, lctx, model.layers[il].ffn_norm, cur,
                     model.layers[il].ffn_gate_inp,  nullptr,
                     w(model.layers[il].ffn_up_exps),   nullptr,
