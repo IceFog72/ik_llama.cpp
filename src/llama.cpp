@@ -8018,7 +8018,7 @@ static void llama_resident_workspace_reset(llama_context & ctx) {
 static void llama_resident_workspace_generation(llama_context & ctx) {
     auto * root = llama_resident_workspace_root(ctx);
     if (root->cparams.moe_resident_ubatch && root->resident_initial_prompt) {
-        LLAMA_LOG_INFO("%s: workspace capped at %u tokens until full context reset\n",
+        LLAMA_LOG_INFO("%s: generation workspace capped at %u tokens; follow-up prompts of 512+ tokens grow it again\n",
                 __func__, root->cparams.moe_resident_ubatch);
         root->resident_initial_prompt = false;
     }
@@ -8044,9 +8044,12 @@ static bool llama_adapt_resident_workspace(llama_context & lctx, uint32_t demand
     if (root == &lctx && demand == 1 && root->kv_self.used > 0) {
         llama_resident_workspace_generation(*root);
     }
-    // Once generation starts, even a large follow-up must be chunked through
-    // the small workspace. Batch demand alone must never flush resident experts.
-    const bool prefill = root->resident_initial_prompt && demand > small;
+    // A follow-up prompt of 512+ tokens also grows: small chunks run each miss
+    // on the CPU (~10 ms/token measured), a large ubatch streams every expert
+    // once (~2.5 s). The release remembers the expert cache and the next
+    // generation workspace refills it. A grown workspace keeps the prompt tail.
+    const bool prefill = demand > small && (root->resident_initial_prompt ||
+            demand >= 512 || root->prefill_ubatch != 0);
     auto ready = [prefill, small](const llama_context * ctx) {
         return prefill ? ctx->prefill_ubatch != 0 : ctx->prefill_ubatch == 0 && ctx->active_ubatch == small;
     };
@@ -14391,8 +14394,8 @@ struct llama_data_read {
             }
             throw std::runtime_error("failed to restore kv cache");
         }
-        // Restoring a populated conversation is continuation, not permission
-        // to reclaim its expert working set for a fresh large prompt workspace.
+        // Restoring a populated conversation is continuation: only a follow-up
+        // of 512+ tokens may reclaim its expert working set for prefill.
         if (kv_self.used > 0 && llama_resident_workspace_root(*ctx) == ctx)
             llama_resident_workspace_generation(*ctx);
     }

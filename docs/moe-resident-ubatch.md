@@ -1,7 +1,7 @@
 # Adaptive MoE compute workspace
 
 `--moe-resident-ubatch N` enables a compute-workspace handoff under
-automatic MoE residency. `N` is the generation and follow-up microbatch ceiling in tokens,
+automatic MoE residency. `N` is the generation and short follow-up microbatch ceiling in tokens,
 not an expert-cache budget. `--moe-resident [MiB|auto]` still controls experts.
 
 With `--moe-resident auto` or a MiB cap and no `-ub`, the handoff is on by
@@ -13,10 +13,10 @@ off with `-np` above 1, graph or attention split modes, an evaluation callback,
 | Options | Workspace policy |
 | --- | --- |
 | No residency, or `-ub` given, or `--moe-resident-ubatch 0` | Ordinary fixed workspace policy |
-| `--moe-resident auto` (or a MiB cap) without `-ub` | Automatic prefill workspace, then the offload-derived ceiling until full context reset |
+| `--moe-resident auto` (or a MiB cap) without `-ub` | Automatic prefill workspace, then the offload-derived ceiling |
 | Residency omitted, or `--moe-resident 0` | Adaptation disabled, even if the workspace option is present |
-| `--moe-resident auto --moe-resident-ubatch 512 -ub 2048` | Initial prefill ceiling up to 2048, generation and follow-up ceiling 512 until full context reset |
-| `--moe-resident auto --moe-resident-ubatch 512` without `-ub` | Choose the largest measured initial prefill workspace fitting available GPU memory, in multiples of 512, up to `-b`; then retain the 512 ceiling until full context reset |
+| `--moe-resident auto --moe-resident-ubatch 512 -ub 2048` | Initial prefill ceiling up to 2048, generation and short follow-up ceiling 512 |
+| `--moe-resident auto --moe-resident-ubatch 512` without `-ub` | Choose the largest measured initial prefill workspace fitting available GPU memory, in multiples of 512, up to `-b`; then use the 512 ceiling |
 | `--moe-resident 1536 --moe-resident-ubatch 512` | Same automatic prefill policy, with a separate 1536 MiB expert cap per CUDA backend |
 
 Explicit `-ub` is an upper limit. Both policies can fall back to a smaller
@@ -72,7 +72,7 @@ after prompt evaluation, including follow-ups and regenerations. This applies
 to both `--moe-resident auto` and `--moe-resident N`; disabled residency is a
 no-op. Other API callers can issue the same notification after prefill and
 before starting their generation loop. With adaptive ubatching this notification
-also latches the small workspace ceiling for the rest of the context lifetime.
+also ends the initial-prompt phase.
 The next decode shrinks a remaining large initial-prompt workspace before
 uploading input or modifying KV state. The notification itself does not discard
 the last prompt's host output used for first-token sampling.
@@ -112,19 +112,25 @@ requested. Embedded MTP is supported by coordinating the linked target and
 predictor workspaces. External draft contexts keep their ordinary workspace
 policy; the automatic budget sees their existing allocations as occupied VRAM.
 
-Only the initial prompt after context creation or a full target-context reset
-may select a workspace larger than `N`. Within that phase, batches above `N`
-can use the selected large workspace; smaller batches can shrink it early.
-Once generation starts, every later batch is processed in microbatches of at
-most `N`, including large follow-ups. Follow-ups do not release the expert
-cache to obtain a larger prompt workspace.
+In the initial prompt phase (after context creation or a full target-context
+reset), any batch above `N` selects the large workspace. After generation
+starts, only a batch of at least 512 tokens that is also above `N` does so; the
+rest of that prompt stays in the large workspace. Smaller follow-ups run in
+microbatches of at most `N`. The next one-token generation decode shrinks the
+workspace again.
+
+Each growth releases the expert cache, which the following generation workspace
+refills. It is still worth it: small chunks compute every uncached expert on the
+CPU, while a large microbatch streams each expert to the GPU once. On the
+Qwen4-35B-A3B setup, follow-ups of 1.3k-4k tokens went from 86-101 to
+353-454 tokens/s (RTX 2060, Ryzen 2700X, 64k context, server log, 2026-12-05).
 
 `llama_kv_cache_clear()` and successful full-range sequence removal that leaves
-the target KV empty re-enable initial-prompt growth. Partial removal, ordinary
+the target KV empty re-enable the initial-prompt phase. Partial removal, ordinary
 regeneration and checkpoint restore of a populated conversation do not. An MTP
-predictor reset cannot re-enable target growth. API clients should notify the
-generation boundary explicitly; as a fallback, a single-token target decode in
-an already populated context latches the small ceiling too.
+predictor reset cannot re-enable it. API clients should notify the generation
+boundary explicitly; as a fallback, a single-token target decode in an already
+populated context ends the initial-prompt phase too.
 
 At a transition, both linked contexts finish outstanding computation and
 readback. The scheduler invalidates reusable graph descriptors, remembers the
